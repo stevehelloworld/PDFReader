@@ -1,5 +1,6 @@
 import SwiftUI
 import PDFKit
+import UniformTypeIdentifiers
 
 final class PDFViewPageSource {
     private weak var pdfView: PDFView?
@@ -1022,7 +1023,7 @@ struct DocumentPicker: UIViewControllerRepresentable {
     var onPick: (URL) -> Void
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf], asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf, .cbz], asCopy: false)
         picker.delegate = context.coordinator
         picker.shouldShowFileExtensions = true
         picker.allowsMultipleSelection = false

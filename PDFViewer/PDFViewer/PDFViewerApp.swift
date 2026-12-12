@@ -41,6 +41,7 @@ struct ReaderCommands {
     let zoomActualSize: () -> Void
     let zoomFitPage: () -> Void
     let zoomFitWidth: () -> Void
+    let showAcknowledgements: () -> Void
     let hasDocument: Bool
 }
 
@@ -59,6 +60,11 @@ private struct PDFViewerCommands: Commands {
     @FocusedValue(\.readerCommands) private var commands
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button(String(localized: "致謝與授權")) { commands?.showAcknowledgements() }
+                .disabled(commands == nil)
+        }
+
         CommandGroup(replacing: .newItem) {
             Button(String(localized: "開啟檔案")) { commands?.openFile() }
                 .keyboardShortcut("o", modifiers: .command)

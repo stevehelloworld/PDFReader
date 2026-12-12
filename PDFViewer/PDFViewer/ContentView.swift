@@ -35,6 +35,7 @@ struct ContentView: View {
     @State private var showSearch = false
     @State private var showScrubber = true
     @State private var isFilePickerPresented = false
+    @State private var showAcknowledgements = false
     #if os(iOS)
     @State private var iOSColumnVisibility: NavigationSplitViewVisibility = .all
     @State private var columnVisibilityBeforeFullscreen: NavigationSplitViewVisibility?
@@ -105,6 +106,12 @@ struct ContentView: View {
                 Text(errorMessage)
             }
         }
+        .sheet(isPresented: $showAcknowledgements) {
+            AcknowledgementsView()
+                #if os(macOS)
+                .frame(minWidth: 480, idealWidth: 560, minHeight: 420, idealHeight: 540)
+                #endif
+        }
         .onChange(of: currentPage) { oldPage, newPage in
             guard oldPage != newPage else { return }
             pageInputText = "\(newPage)"
@@ -149,6 +156,7 @@ struct ContentView: View {
             zoomActualSize: { currentZoom = .percent100 },
             zoomFitPage: { currentZoom = .fitPage },
             zoomFitWidth: { currentZoom = .fitWidth },
+            showAcknowledgements: { showAcknowledgements = true },
             hasDocument: document != nil
         ))
         #endif
@@ -259,6 +267,13 @@ struct ContentView: View {
                     Label(String(localized: "開啟檔案"), systemImage: "doc.badge.plus")
                 }
             }
+
+            Button {
+                showAcknowledgements = true
+            } label: {
+                Label(String(localized: "致謝與授權"), systemImage: "info.circle")
+            }
+            .help(String(localized: "致謝與授權"))
         }
     }
     #endif
@@ -461,6 +476,14 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var libraryToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                showAcknowledgements = true
+            } label: {
+                Image(systemName: "info.circle")
+            }
+            .accessibilityLabel(String(localized: "致謝與授權"))
+        }
         ToolbarItemGroup(placement: .topBarTrailing) {
             Menu {
                 Picker(String(localized: "排序"), selection: $librarySortOrderRaw) {
@@ -548,6 +571,12 @@ struct ContentView: View {
                     appearanceMenuContent
                     Divider()
                     zoomMenuContent
+                    Divider()
+                    Button {
+                        showAcknowledgements = true
+                    } label: {
+                        Label(String(localized: "致謝與授權"), systemImage: "doc.text")
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -882,7 +911,7 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         #if os(macOS)
-        .onDrop(of: [UTType.fileURL, UTType.pdf], isTargeted: nil) { providers in
+        .onDrop(of: [UTType.fileURL, UTType.pdf, UTType.cbz], isTargeted: nil) { providers in
             handleDrop(providers: providers)
         }
         #endif
@@ -1368,7 +1397,7 @@ struct ContentView: View {
     private func openFile() {
         #if os(macOS)
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf]
+        panel.allowedContentTypes = [.pdf, .cbz]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
@@ -1508,6 +1537,8 @@ struct ContentView: View {
     private func presentError(_ error: Error) {
         if let pdfError = error as? PDFError {
             errorMessage = pdfError.errorDescription
+        } else if let comicError = error as? ComicArchiveError {
+            errorMessage = comicError.errorDescription
         } else {
             errorMessage = error.localizedDescription
         }
@@ -1563,7 +1594,7 @@ struct ContentView: View {
                     if let str = item as? String { return URL(fileURLWithPath: str) }
                     return nil
                 }()
-                guard let url, url.pathExtension.lowercased() == "pdf" else { return }
+                guard let url, ComicFileFormat.isSupportedDocument(url: url) else { return }
                 Task { @MainActor in
                     await loadPDF(from: url)
                 }

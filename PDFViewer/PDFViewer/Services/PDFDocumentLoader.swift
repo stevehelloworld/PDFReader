@@ -35,26 +35,28 @@ enum PDFDocumentLoader {
                         throw PDFError.fileNotFound
                     }
                     // resolve() already started access
-                    guard FileManager.default.fileExists(atPath: url.path) else {
+                    let loaded: LoadedPDF
+                    do {
+                        guard FileManager.default.fileExists(atPath: url.path) else {
+                            throw PDFError.fileNotFound
+                        }
+                        let (document, bookID) = try Self.openDocument(at: url)
+                        // Recreate the bookmark after every successful resolution so a stale
+                        // bookmark doesn't get written back into the recent-file history.
+                        let bookmark = SecurityScopedURLResolver.makeBookmark(for: url) ?? file.bookmarkData
+                        loaded = LoadedPDF(
+                            document: document,
+                            url: url,
+                            fileName: file.name,
+                            bookmarkData: bookmark,
+                            fileID: file.id,
+                            bookID: bookID
+                        )
+                    } catch {
                         SecurityScopedURLResolver.stopAccess(url)
-                        throw PDFError.fileNotFound
+                        throw error
                     }
-                    guard let document = PDFDocument(url: url), document.pageCount > 0 else {
-                        SecurityScopedURLResolver.stopAccess(url)
-                        throw PDFError.invalidPDF
-                    }
-                    let bookID = BookIdentity.bookID(for: url)
-                    // Recreate the bookmark after every successful resolution so a stale
-                    // bookmark doesn't get written back into the recent-file history.
-                    let bookmark = SecurityScopedURLResolver.makeBookmark(for: url) ?? file.bookmarkData
-                    continuation.resume(returning: LoadedPDF(
-                        document: document,
-                        url: url,
-                        fileName: file.name,
-                        bookmarkData: bookmark,
-                        fileID: file.id,
-                        bookID: bookID
-                    ))
+                    continuation.resume(returning: loaded)
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -67,28 +69,41 @@ enum PDFDocumentLoader {
             throw PDFError.accessDenied
         }
 
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        do {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw PDFError.fileNotFound
+            }
+
+            let (document, bookID) = try openDocument(at: url)
+            let bookmark = SecurityScopedURLResolver.makeBookmark(for: url) ?? existingBookmark
+            let name = url.lastPathComponent
+            let id = RecentFile.makeID(name: name, path: url.path, bookmarkData: bookmark)
+
+            return LoadedPDF(
+                document: document,
+                url: url,
+                fileName: name,
+                bookmarkData: bookmark,
+                fileID: id,
+                bookID: bookID
+            )
+        } catch {
             SecurityScopedURLResolver.stopAccess(url)
-            throw PDFError.fileNotFound
+            throw error
+        }
+    }
+
+    private static func openDocument(at url: URL) throws -> (document: PDFDocument, bookID: String?) {
+        if ComicFileFormat.isCBZ(url: url) {
+            let document = try ComicArchiveDocument(url: url)
+            let bookID = BookIdentity.contentHashID(for: url)
+            return (document, bookID)
         }
 
         guard let document = PDFDocument(url: url), document.pageCount > 0 else {
-            SecurityScopedURLResolver.stopAccess(url)
             throw PDFError.invalidPDF
         }
-
         let bookID = BookIdentity.bookID(for: url)
-        let bookmark = SecurityScopedURLResolver.makeBookmark(for: url) ?? existingBookmark
-        let name = url.lastPathComponent
-        let id = RecentFile.makeID(name: name, path: url.path, bookmarkData: bookmark)
-
-        return LoadedPDF(
-            document: document,
-            url: url,
-            fileName: name,
-            bookmarkData: bookmark,
-            fileID: id,
-            bookID: bookID
-        )
+        return (document, bookID)
     }
 }

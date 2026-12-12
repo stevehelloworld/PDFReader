@@ -114,7 +114,26 @@ struct ThumbnailCell: View {
         .task(id: TaskKey(documentID: ObjectIdentifier(document), pageIndex: pageIndex)) {
             image = nil
             let idx = pageIndex
-            if let sourceURL = document.documentURL {
+            if let comicDocument = document as? ComicArchiveDocument {
+                let cache = PDFHistoryManager.shared
+                let cacheKey = cache.pageThumbnailCacheKey(for: comicDocument.archiveURL, pageIndex: idx)
+                if let cached = cache.cachedPageThumbnail(for: cacheKey) {
+                    image = cached
+                    return
+                }
+
+                let page = comicDocument.page(at: idx)
+                let generated = await Task.detached(priority: .utility) { () -> PlatformImage? in
+                    autoreleasepool { () -> PlatformImage? in
+                        page?.thumbnail(of: CGSize(width: 160, height: 220), for: .mediaBox)
+                    }
+                }.value
+                if let generated {
+                    cache.storePageThumbnail(generated, for: cacheKey)
+                    guard !Task.isCancelled else { return }
+                    image = generated
+                }
+            } else if let sourceURL = document.documentURL {
                 let cache = PDFHistoryManager.shared
                 let cacheKey = cache.pageThumbnailCacheKey(for: sourceURL, pageIndex: idx)
                 if let cached = cache.cachedPageThumbnail(for: cacheKey) {

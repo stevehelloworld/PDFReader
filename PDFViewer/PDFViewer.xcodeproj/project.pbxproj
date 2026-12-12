@@ -6,6 +6,11 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		A3C800012F00000100CB2001 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = A3C800032F00000100CB2003 /* ZIPFoundation */; };
+		A3C800042F00000100CB2004 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = A3C800052F00000100CB2005 /* ZIPFoundation */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		A303CF0E2E1F754000C1C600 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -65,6 +70,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A3C800012F00000100CB2001 /* ZIPFoundation in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -72,6 +78,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A3C800042F00000100CB2004 /* ZIPFoundation in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -126,6 +133,7 @@
 			);
 			name = PDFViewer;
 			packageProductDependencies = (
+				A3C800032F00000100CB2003 /* ZIPFoundation */,
 			);
 			productName = PDFViewer;
 			productReference = A303CEFF2E1F753D00C1C600 /* PDFViewer.app */;
@@ -149,6 +157,7 @@
 			);
 			name = PDFViewerTests;
 			packageProductDependencies = (
+				A3C800052F00000100CB2005 /* ZIPFoundation */,
 			);
 			productName = PDFViewerTests;
 			productReference = A303CF0D2E1F754000C1C600 /* PDFViewerTests.xctest */;
@@ -213,6 +222,9 @@
 			);
 			mainGroup = A303CEF62E1F753D00C1C600;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A3C800022F00000100CB2002 /* XCRemoteSwiftPackageReference "ZIPFoundation" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A303CF002E1F753D00C1C600 /* Products */;
 			projectDirPath = "";
@@ -685,6 +697,30 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		A3C800022F00000100CB2002 /* XCRemoteSwiftPackageReference "ZIPFoundation" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/weichsel/ZIPFoundation.git";
+			requirement = {
+				kind = exactVersion;
+				version = 0.9.21;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A3C800032F00000100CB2003 /* ZIPFoundation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A3C800022F00000100CB2002 /* XCRemoteSwiftPackageReference "ZIPFoundation" */;
+			productName = ZIPFoundation;
+		};
+		A3C800052F00000100CB2005 /* ZIPFoundation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A3C800022F00000100CB2002 /* XCRemoteSwiftPackageReference "ZIPFoundation" */;
+			productName = ZIPFoundation;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A303CEF72E1F753D00C1C600 /* Project object */;
 }

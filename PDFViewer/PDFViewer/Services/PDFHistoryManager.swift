@@ -141,8 +141,13 @@ final class PDFHistoryManager: ObservableObject {
             guard let url = SecurityScopedURLResolver.resolve(file: file) else { return nil }
             defer { SecurityScopedURLResolver.stopAccess(url) }
 
+            let targetPageIndex = max(0, file.currentPage - 1)
+            if ComicFileFormat.isCBZ(url: url) {
+                return ComicArchiveDocument.thumbnail(at: url, pageIndex: targetPageIndex, size: size)
+            }
+
             guard let document = PDFDocument(url: url),
-                  let page = document.page(at: max(0, file.currentPage - 1)) ?? document.page(at: 0)
+                  let page = document.page(at: targetPageIndex) ?? document.page(at: 0)
             else { return nil }
 
             return page.thumbnail(of: size, for: .mediaBox)
