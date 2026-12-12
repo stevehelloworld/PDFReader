@@ -6,10 +6,10 @@ import XCTest
 /// QA_MARKERS (host watcher dir: a file per mid-curl hold so the host can screenshot it).
 final class PageCurlUITests: XCTestCase {
     var env: [String: String] { ProcessInfo.processInfo.environment }
-    var out: String { env["QA_OUT"] ?? "/tmp/comicp1-curl" }
+    var out: String { QAFixtures.outputDir("curl") }
     var app: XCUIApplication!
 
-    var samplePath: String { env["QA_SAMPLE_PDF"] ?? "/Users/steveyeh/Projects/PDFviewer/duo-tools/sample.pdf" }
+    var samplePath: String { QAFixtures.samplePDFPath() }
 
     func recentsArgument() throws -> String {
         let entry: [String: Any] = [

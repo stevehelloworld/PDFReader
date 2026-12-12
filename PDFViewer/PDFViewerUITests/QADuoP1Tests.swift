@@ -2,7 +2,7 @@
 import XCTest
 final class QADuoP1Tests: XCTestCase {
     var env: [String: String] { ProcessInfo.processInfo.environment }
-    var out: String { env["QA_OUT"] ?? "/Users/steveyeh/Projects/PDFviewer/duo-tools/shots/qa" }
+    var out: String { QAFixtures.outputDir("qa") }
     var tag: String { env["QA_TAG"] ?? "x" }
     var app: XCUIApplication!
     func shot(_ n: String) {
@@ -30,7 +30,7 @@ final class QADuoP1Tests: XCTestCase {
     }
     /// Sample PDF the seeded recents entry points at. Override with
     /// `TEST_RUNNER_QA_SAMPLE_PDF=/path/to.pdf xcodebuild test ...`.
-    var samplePath: String { env["QA_SAMPLE_PDF"] ?? "/Users/steveyeh/Projects/PDFviewer/duo-tools/sample.pdf" }
+    var samplePath: String { QAFixtures.samplePDFPath() }
     /// `-recentPDFFiles_v2` launch argument: the recents JSON as an NSData plist literal (`<hex>`).
     func recentsArgument() throws -> String {
         XCTAssertTrue(FileManager.default.fileExists(atPath: samplePath), "sample PDF missing at \(samplePath)")
