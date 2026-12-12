@@ -10,15 +10,51 @@ enum QAFixtures {
         bundle: Bundle? = nil,
         sourceFile: String? = nil
     ) -> String {
-        if let overridePath = environment["QA_SAMPLE_PDF"], !overridePath.isEmpty {
+        sampleFixturePath(
+            envKey: "QA_SAMPLE_PDF",
+            resourceName: "sample",
+            resourceExtension: "pdf",
+            environment: environment,
+            fileManager: fileManager,
+            bundle: bundle,
+            sourceFile: sourceFile ?? #filePath
+        )
+    }
+
+    static func sampleCBZPath(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default,
+        bundle: Bundle? = nil,
+        sourceFile: String? = nil
+    ) -> String {
+        sampleFixturePath(
+            envKey: "QA_SAMPLE_CBZ",
+            resourceName: "sample",
+            resourceExtension: "cbz",
+            environment: environment,
+            fileManager: fileManager,
+            bundle: bundle,
+            sourceFile: sourceFile ?? #filePath
+        )
+    }
+
+    private static func sampleFixturePath(
+        envKey: String,
+        resourceName: String,
+        resourceExtension: String,
+        environment: [String: String],
+        fileManager: FileManager,
+        bundle: Bundle?,
+        sourceFile: String
+    ) -> String {
+        if let overridePath = environment[envKey], !overridePath.isEmpty {
             return overridePath
         }
 
-        let baseFile = sourceFile ?? #filePath
-        let fixturePath = URL(fileURLWithPath: baseFile)
+        let fixturePath = URL(fileURLWithPath: sourceFile)
             .deletingLastPathComponent()
             .appendingPathComponent("Fixtures", isDirectory: true)
-            .appendingPathComponent("sample.pdf", isDirectory: false)
+            .appendingPathComponent("\(resourceName).\(resourceExtension)", isDirectory: false)
             .path
 
         if fileManager.fileExists(atPath: fixturePath) {
@@ -26,8 +62,8 @@ enum QAFixtures {
         }
 
         let testBundle = bundle ?? Bundle(for: BundleToken.self)
-        if let bundledPath = testBundle.path(forResource: "sample", ofType: "pdf")
-            ?? testBundle.path(forResource: "sample", ofType: "pdf", inDirectory: "Fixtures") {
+        if let bundledPath = testBundle.path(forResource: resourceName, ofType: resourceExtension)
+            ?? testBundle.path(forResource: resourceName, ofType: resourceExtension, inDirectory: "Fixtures") {
             return bundledPath
         }
 
