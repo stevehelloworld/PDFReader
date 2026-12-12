@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var currentFileName: String?
     @State private var currentFileID: String?
     @State private var currentBookmark: Data?
+    @State private var currentBookID: String?
 
     // Reader state
     @State private var readingMode: ReadingMode = .singlePage
@@ -108,6 +109,9 @@ struct ContentView: View {
             guard oldPage != newPage else { return }
             pageInputText = "\(newPage)"
             scheduleSaveProgress()
+            if let bookID = currentBookID {
+                ReadingProgressStore.shared.record(pageIndex: newPage - 1, for: bookID)
+            }
         }
         .onChange(of: readingMode) { _, _ in scheduleSaveProgress() }
         .onChange(of: isContinuous) { _, _ in scheduleSaveProgress() }
@@ -117,6 +121,7 @@ struct ContentView: View {
             if phase == .background || phase == .inactive {
                 saveTask?.cancel()
                 saveCurrentProgress()
+                ReadingProgressStore.shared.flush()
             }
         }
         .onDisappear {
@@ -1445,7 +1450,12 @@ struct ContentView: View {
         currentFileName = loaded.fileName
         currentFileID = loaded.fileID
         currentBookmark = loaded.bookmarkData
+        currentBookID = loaded.bookID
         totalPages = loaded.document.pageCount
+
+        let syncedPage: Int? = loaded.bookID
+            .flatMap { ReadingProgressStore.shared.pageIndex(for: $0) }
+            .map { min(max($0 + 1, 1), totalPages) }
 
         if let progress {
             if let mode = ReadingMode(rawValue: progress.readingMode) {
@@ -1456,7 +1466,7 @@ struct ContentView: View {
                 appearance = app
             }
             currentZoom = ZoomLevel(rawValue: progress.zoomLevel) ?? .fitPage
-            let page = min(max(progress.currentPage, 1), totalPages)
+            let page = syncedPage ?? min(max(progress.currentPage, 1), totalPages)
             currentPage = page
             pageInputText = "\(page)"
         } else {
@@ -1464,8 +1474,9 @@ struct ContentView: View {
             isContinuous = false
             appearance = .automatic
             currentZoom = .fitPage
-            currentPage = 1
-            pageInputText = "1"
+            let page = syncedPage ?? 1
+            currentPage = page
+            pageInputText = "\(page)"
         }
 
         let entry = RecentFile(

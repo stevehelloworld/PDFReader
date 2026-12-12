@@ -9,6 +9,12 @@ import SwiftUI
 
 @main
 struct PDFViewerApp: App {
+    init() {
+        MainActor.assumeIsolated {
+            ReadingProgressStore.shared.start()
+        }
+    }
+
     var body: some Scene {
         WindowGroup(id: "main") {
             ContentView()
