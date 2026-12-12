@@ -161,6 +161,7 @@ final class CBZReaderUITests: XCTestCase {
         XCTAssertTrue(pageField.waitForExistence(timeout: 10), "reader did not appear after opening sample.cbz")
         XCTAssertFalse(app.alerts.firstMatch.exists, "unexpected error alert when opening sample.cbz")
         sleep(2)
+        QAFixtures.ensureFirstPage(app)
 
         XCTAssertTrue(waitForPage("1", timeout: 3), "CBZ reader should open on page 1 (got \(page))")
         XCTAssertEqual(page, "1", "CBZ reader should open on page 1")

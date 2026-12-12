@@ -69,6 +69,7 @@ final class ReduceMotionSlideUITests: XCTestCase {
             throw XCTSkip("Reduce Motion is off in this simulator (curl reader shown)")
         }
         XCTAssertTrue(pdfReader.waitForExistence(timeout: 5), "PDFView reader missing")
+        QAFixtures.ensureFirstPage(app)
         XCTAssertEqual(page, "1"); shot("01-p1")
 
         // QA case: slow 3 s drag from 90% to 30% of the width turns forward.

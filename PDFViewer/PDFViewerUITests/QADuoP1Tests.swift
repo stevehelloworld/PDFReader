@@ -112,6 +112,7 @@ final class QADuoP1Tests: XCTestCase {
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS 'sample'")).firstMatch
         if !row.isHittable { XCUIDevice.shared.orientation = .portrait; sleep(1) }
         XCTAssertTrue(row.waitForExistence(timeout: 5)); row.tap(); sleep(3)
+        QAFixtures.ensureFirstPage(app)
         shot("02-reader"); log("reader")
         // go to page 3 via field
         let f = app.textFields.firstMatch

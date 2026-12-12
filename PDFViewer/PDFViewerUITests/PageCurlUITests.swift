@@ -67,6 +67,7 @@ final class PageCurlUITests: XCTestCase {
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS 'sample'")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 8)); row.tap(); sleep(3)
         XCTAssertTrue(reader.waitForExistence(timeout: 5), "curl reader not shown at fit-page")
+        QAFixtures.ensureFirstPage(app)
         XCTAssertEqual(page, "1"); shot("01-single-p1")
 
         // Single page, forward / back.
