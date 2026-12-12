@@ -7,6 +7,7 @@ struct LoadedPDF {
     let fileName: String
     let bookmarkData: Data?
     let fileID: String
+    let bookID: String?
 }
 
 enum PDFDocumentLoader {
@@ -42,6 +43,7 @@ enum PDFDocumentLoader {
                         SecurityScopedURLResolver.stopAccess(url)
                         throw PDFError.invalidPDF
                     }
+                    let bookID = BookIdentity.bookID(for: url)
                     // Recreate the bookmark after every successful resolution so a stale
                     // bookmark doesn't get written back into the recent-file history.
                     let bookmark = SecurityScopedURLResolver.makeBookmark(for: url) ?? file.bookmarkData
@@ -50,7 +52,8 @@ enum PDFDocumentLoader {
                         url: url,
                         fileName: file.name,
                         bookmarkData: bookmark,
-                        fileID: file.id
+                        fileID: file.id,
+                        bookID: bookID
                     ))
                 } catch {
                     continuation.resume(throwing: error)
@@ -74,6 +77,7 @@ enum PDFDocumentLoader {
             throw PDFError.invalidPDF
         }
 
+        let bookID = BookIdentity.bookID(for: url)
         let bookmark = SecurityScopedURLResolver.makeBookmark(for: url) ?? existingBookmark
         let name = url.lastPathComponent
         let id = RecentFile.makeID(name: name, path: url.path, bookmarkData: bookmark)
@@ -83,7 +87,8 @@ enum PDFDocumentLoader {
             url: url,
             fileName: name,
             bookmarkData: bookmark,
-            fileID: id
+            fileID: id,
+            bookID: bookID
         )
     }
 }
