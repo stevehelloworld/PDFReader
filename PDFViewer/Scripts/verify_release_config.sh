@@ -73,8 +73,39 @@ if [[ "$plist_ok" -eq 1 ]]; then
   doc_types_xml="$(/usr/bin/plutil -extract CFBundleDocumentTypes xml1 -o - "$plist_path" 2>/dev/null || true)"
   if [[ -z "$doc_types_xml" ]]; then
     report_error "CFBundleDocumentTypes is missing from Info.plist."
-  elif ! printf '%s\n' "$doc_types_xml" | /usr/bin/grep -Fq '<string>com.adobe.pdf</string>'; then
-    report_error "CFBundleDocumentTypes must declare 'com.adobe.pdf'."
+  else
+    if ! printf '%s\n' "$doc_types_xml" | /usr/bin/grep -Fq '<string>com.adobe.pdf</string>'; then
+      report_error "CFBundleDocumentTypes must declare 'com.adobe.pdf'."
+    fi
+    if ! printf '%s\n' "$doc_types_xml" | /usr/bin/grep -Fq '<string>steveyeh.PDFViewer.cbz</string>'; then
+      report_error "CFBundleDocumentTypes must declare 'steveyeh.PDFViewer.cbz'."
+    fi
+  fi
+
+  imported_types_xml="$(/usr/bin/plutil -extract UTImportedTypeDeclarations xml1 -o - "$plist_path" 2>/dev/null || true)"
+  if [[ -z "$imported_types_xml" ]]; then
+    report_error "UTImportedTypeDeclarations is missing from Info.plist."
+  else
+    cbz_uti_found=0
+    cbz_ext_found=0
+    uti_idx=0
+    while /usr/libexec/PlistBuddy -c "Print :UTImportedTypeDeclarations:${uti_idx}" "$plist_path" >/dev/null 2>&1; do
+      uti_id="$(/usr/libexec/PlistBuddy -c "Print :UTImportedTypeDeclarations:${uti_idx}:UTTypeIdentifier" "$plist_path" 2>/dev/null || true)"
+      if [[ "$uti_id" == "steveyeh.PDFViewer.cbz" ]]; then
+        cbz_uti_found=1
+        ext_xml="$(/usr/libexec/PlistBuddy -x -c "Print :UTImportedTypeDeclarations:${uti_idx}:UTTypeTagSpecification:public.filename-extension" "$plist_path" 2>/dev/null || true)"
+        if printf '%s\n' "$ext_xml" | /usr/bin/grep -Fq '<string>cbz</string>'; then
+          cbz_ext_found=1
+        fi
+      fi
+      uti_idx=$((uti_idx + 1))
+    done
+
+    if [[ "$cbz_uti_found" -eq 0 ]]; then
+      report_error "UTImportedTypeDeclarations must declare 'steveyeh.PDFViewer.cbz'."
+    elif [[ "$cbz_ext_found" -eq 0 ]]; then
+      report_error "UTImportedTypeDeclarations entry 'steveyeh.PDFViewer.cbz' must declare filename extension 'cbz'."
+    fi
   fi
 
   forbidden_keys="$(
