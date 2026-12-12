@@ -115,6 +115,7 @@
 				A303CEFB2E1F753D00C1C600 /* Sources */,
 				A303CEFC2E1F753D00C1C600 /* Frameworks */,
 				A303CEFD2E1F753D00C1C600 /* Resources */,
+				A303D0012E8000000000AAAA /* Verify Release config */,
 			);
 			buildRules = (
 			);
@@ -247,6 +248,32 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		A303D0012E8000000000AAAA /* Verify Release config */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/Scripts/verify_release_config.sh",
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+				"$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)",
+			);
+			name = "Verify Release config";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "# Fails Release builds when required config is missing or QA hooks leak (no silent demo/mock fallback).\n\"$SRCROOT/Scripts/verify_release_config.sh\"\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		A303CEFB2E1F753D00C1C600 /* Sources */ = {
