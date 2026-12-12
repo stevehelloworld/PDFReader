@@ -1,68 +1,150 @@
 #!/bin/bash
-# Verify Release config (Run Script build phase of the PDFViewer app target).
-#
-# Release builds must never silently fall back to a demo/mock/test configuration.
-# This script inspects the *built* app (Info.plist + bundle contents) and fails the
-# build with "error:" lines when a required item is missing or a QA/test-only hook leaked in.
-# Debug (and any non-Release) builds skip it. Works for iOS, iOS Simulator and macOS.
-set -u
+set -euo pipefail
 
-if [ "${CONFIGURATION:-}" != "Release" ]; then
-  echo "Verify Release config: skipped (CONFIGURATION=${CONFIGURATION:-unset})"
+config="${CONFIGURATION:-}"
+if [[ "$config" != "Release" ]]; then
+  echo "Verify Release config: skipped (CONFIGURATION=${config})"
   exit 0
 fi
 
-PLIST="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
-WRAPPER="${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
-PB=/usr/libexec/PlistBuddy
-EXPECTED_BUNDLE_ID="steveyeh.PDFViewer"
-fail=0
-err() { echo "error: [Verify Release config] $*"; fail=1; }
+error_count=0
+report_error() {
+  echo "error: [Verify Release config] $1" >&2
+  error_count=$((error_count + 1))
+}
 
-if [ ! -f "$PLIST" ]; then
-  err "built Info.plist not found at $PLIST"
+target_build_dir="${TARGET_BUILD_DIR:-}"
+infoplist_rel="${INFOPLIST_PATH:-}"
+wrapper_name="${WRAPPER_NAME:-}"
+
+plist_path=""
+bundle_path=""
+bundle_id=""
+short_version=""
+bundle_version=""
+
+plist_ok=0
+if [[ -z "$target_build_dir" || -z "$infoplist_rel" ]]; then
+  report_error "TARGET_BUILD_DIR or INFOPLIST_PATH is not set."
+else
+  plist_path="${target_build_dir%/}/${infoplist_rel#/}"
+  if [[ ! -f "$plist_path" ]]; then
+    report_error "Built Info.plist not found at: $plist_path"
+  elif ! /usr/bin/plutil -lint -s "$plist_path" >/dev/null 2>&1; then
+    report_error "Built Info.plist is not a valid property list: $plist_path"
+  else
+    plist_ok=1
+  fi
+fi
+
+read_plist_key() {
+  /usr/libexec/PlistBuddy -c "Print :$1" "$plist_path" 2>/dev/null || true
+}
+
+if [[ "$plist_ok" -eq 1 ]]; then
+  bundle_id="$(read_plist_key "CFBundleIdentifier")"
+  if [[ -z "${bundle_id//[[:space:]]/}" ]]; then
+    report_error "CFBundleIdentifier is missing or empty in Info.plist."
+  elif [[ "$bundle_id" != "steveyeh.PDFViewer" ]]; then
+    report_error "CFBundleIdentifier must be 'steveyeh.PDFViewer' (found '$bundle_id')."
+  fi
+
+  display_name="$(read_plist_key "CFBundleDisplayName")"
+  if [[ -z "${display_name//[[:space:]]/}" ]]; then
+    report_error "CFBundleDisplayName is missing or empty in Info.plist."
+  fi
+
+  version_regex='^[0-9]+(\.[0-9]+){0,2}$'
+
+  short_version="$(read_plist_key "CFBundleShortVersionString")"
+  if [[ -z "${short_version//[[:space:]]/}" ]]; then
+    report_error "CFBundleShortVersionString is missing or empty in Info.plist."
+  elif [[ ! "$short_version" =~ $version_regex ]]; then
+    report_error "CFBundleShortVersionString must be 1 to 3 dot-separated integers (found '$short_version')."
+  fi
+
+  bundle_version="$(read_plist_key "CFBundleVersion")"
+  if [[ -z "${bundle_version//[[:space:]]/}" ]]; then
+    report_error "CFBundleVersion is missing or empty in Info.plist."
+  elif [[ ! "$bundle_version" =~ $version_regex ]]; then
+    report_error "CFBundleVersion must be 1 to 3 dot-separated integers (found '$bundle_version')."
+  fi
+
+  doc_types_xml="$(/usr/bin/plutil -extract CFBundleDocumentTypes xml1 -o - "$plist_path" 2>/dev/null || true)"
+  if [[ -z "$doc_types_xml" ]]; then
+    report_error "CFBundleDocumentTypes is missing from Info.plist."
+  elif ! printf '%s\n' "$doc_types_xml" | /usr/bin/grep -Fq '<string>com.adobe.pdf</string>'; then
+    report_error "CFBundleDocumentTypes must declare 'com.adobe.pdf'."
+  fi
+
+  forbidden_keys="$(
+    /usr/bin/plutil -convert xml1 -o - "$plist_path" 2>/dev/null \
+      | /usr/bin/sed -n 's#^[[:space:]]*<key>\(.*\)</key>[[:space:]]*$#\1#p' \
+      | /usr/bin/awk '/^(QA_|TEST_RUNNER_|XCTest)/ { print; next } { u = toupper($0); if (u ~ /SAMPLE_PDF|DEMO|MOCK/) print }' \
+      | /usr/bin/sort -u \
+      || true
+  )"
+  if [[ -n "$forbidden_keys" ]]; then
+    old_ifs="$IFS"
+    IFS=$'\n'
+    set -f
+    for bad_key in $forbidden_keys; do
+      [[ -z "$bad_key" ]] && continue
+      report_error "Forbidden QA/test/demo/mock key found in Info.plist: '$bad_key'"
+    done
+    set +f
+    IFS="$old_ifs"
+  fi
+fi
+
+bundle_ok=0
+if [[ -z "$target_build_dir" || -z "$wrapper_name" ]]; then
+  report_error "TARGET_BUILD_DIR or WRAPPER_NAME is not set."
+else
+  bundle_path="${target_build_dir%/}/${wrapper_name#/}"
+  bundle_path="${bundle_path%/}"
+  if [[ ! -d "$bundle_path" ]]; then
+    report_error "App bundle directory not found at: $bundle_path"
+  else
+    bundle_ok=1
+  fi
+fi
+
+if [[ "$bundle_ok" -eq 1 ]]; then
+  if [[ ! -f "$bundle_path/Assets.car" && ! -f "$bundle_path/Contents/Resources/Assets.car" ]]; then
+    report_error "Assets.car is missing from app bundle ($bundle_path)."
+  fi
+
+  forbidden_items="$(
+    /usr/bin/find "$bundle_path" -mindepth 1 \( \
+      -iname '*.pdf' -o \
+      -iname '.env*' -o \
+      -iname 'GoogleService-Info.plist' -o \
+      -iname '*mock*' -o \
+      -iname '*demo*' -o \
+      -iname 'QA*' -o \
+      -iname '*.xctest' -o \
+      -iname '*.xctestconfiguration' \
+    \) -print 2>/dev/null | /usr/bin/sort || true
+  )"
+  if [[ -n "$forbidden_items" ]]; then
+    old_ifs="$IFS"
+    IFS=$'\n'
+    set -f
+    for bad_item in $forbidden_items; do
+      [[ -z "$bad_item" ]] && continue
+      rel_item="${bad_item#"$bundle_path/"}"
+      report_error "Forbidden file or bundle found in app bundle: $rel_item"
+    done
+    set +f
+    IFS="$old_ifs"
+  fi
+fi
+
+if [[ "$error_count" -gt 0 ]]; then
+  echo "error: [Verify Release config] Release verification failed with $error_count error(s)." >&2
   exit 1
 fi
 
-read_key() { "$PB" -c "Print :$1" "$PLIST" 2>/dev/null; }
-
-# 1. Required, non-empty scalar keys.
-for key in CFBundleIdentifier CFBundleDisplayName CFBundleShortVersionString CFBundleVersion; do
-  val="$(read_key "$key")"
-  if [ -z "${val//[[:space:]]/}" ]; then err "Info.plist key $key is missing or empty"; fi
-done
-
-# 2. Version formats (App Store: dotted integers).
-short="$(read_key CFBundleShortVersionString)"
-build="$(read_key CFBundleVersion)"
-if [ -n "$short" ] && ! [[ "$short" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then err "CFBundleShortVersionString '$short' is not a dotted-integer version"; fi
-if [ -n "$build" ] && ! [[ "$build" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then err "CFBundleVersion '$build' is not a dotted-integer build number"; fi
-
-# 3. Bundle identifier must be the shipping one.
-bid="$(read_key CFBundleIdentifier)"
-if [ -n "$bid" ] && [ "$bid" != "$EXPECTED_BUNDLE_ID" ]; then err "CFBundleIdentifier is '$bid', expected '$EXPECTED_BUNDLE_ID'"; fi
-
-# 4. PDF document type registration (the app opens PDFs from Files / Open In).
-if ! "$PB" -c "Print :CFBundleDocumentTypes" "$PLIST" 2>/dev/null | grep -q "com.adobe.pdf"; then
-  err "Info.plist CFBundleDocumentTypes does not declare com.adobe.pdf"
-fi
-
-# 5. QA/test-only hooks must not leak into the shipping Info.plist.
-#    (QA_* variables are UI-test environment only: QA_SAMPLE_PDF, QA_OUT, QA_FOLD, ...)
-leaked="$(plutil -convert xml1 -o - "$PLIST" 2>/dev/null | grep -oE '<key>[^<]*</key>' | sed -E 's/<\/?key>//g' | grep -E '^(QA_|TEST_RUNNER_|XCTest)|SAMPLE_PDF|DEMO|MOCK' || true)"
-if [ -n "$leaked" ]; then err "QA/test-only keys leaked into Info.plist: $(echo "$leaked" | tr '\n' ' ')"; fi
-
-# 6. Compiled resources the shipping app needs (asset catalog: AppIcon/AccentColor).
-if [ -z "$(find "$WRAPPER" -name Assets.car -print -quit 2>/dev/null)" ]; then
-  err "Assets.car (asset catalog with AppIcon) is missing from ${WRAPPER_NAME}"
-fi
-
-# 7. No demo/mock/QA payloads or stray secret/config files in the bundle.
-stray="$(find "$WRAPPER" \( -iname '*.pdf' -o -iname '.env*' -o -iname 'GoogleService-Info.plist' -o -iname '*mock*' -o -iname '*demo*' -o -iname 'QA*' -o -iname '*.xctest' -o -iname '*.xctestconfiguration' \) -print 2>/dev/null | head -5)"
-if [ -n "$stray" ]; then err "unexpected demo/test/config files in app bundle: $(echo "$stray" | tr '\n' ' ')"; fi
-
-if [ "$fail" -ne 0 ]; then
-  echo "error: [Verify Release config] FAILED - fix the items above; Release never falls back to demo/mock config."
-  exit 1
-fi
-echo "Verify Release config: OK ($bid $short ($build))"
+echo "Verify Release config: OK ($bundle_id $short_version ($bundle_version))"
+exit 0

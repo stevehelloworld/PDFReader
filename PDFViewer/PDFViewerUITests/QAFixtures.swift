@@ -1,26 +1,50 @@
 #if os(iOS)
 import Foundation
 
-/// Locations shared by the QA UI tests, free of machine-specific paths.
 enum QAFixtures {
-    /// Sample PDF (6 pages) the seeded recents entry points at.
-    /// Order: `TEST_RUNNER_QA_SAMPLE_PDF` override, the repo fixture next to this file
-    /// (`#filePath`-relative), then a copy inside the UI test bundle.
-    static func samplePDFPath(env: [String: String] = ProcessInfo.processInfo.environment, file: String = #filePath) -> String {
-        if let p = env["QA_SAMPLE_PDF"], !p.isEmpty { return p }
-        let repoFixture = URL(fileURLWithPath: file).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/sample.pdf").path
-        if FileManager.default.fileExists(atPath: repoFixture) { return repoFixture }
-        if let bundled = Bundle(for: FixtureAnchor.self).url(forResource: "sample", withExtension: "pdf") { return bundled.path }
-        return repoFixture
+    private final class BundleToken {}
+
+    static func samplePDFPath(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default,
+        bundle: Bundle? = nil,
+        sourceFile: String? = nil
+    ) -> String {
+        if let overridePath = environment["QA_SAMPLE_PDF"], !overridePath.isEmpty {
+            return overridePath
+        }
+
+        let baseFile = sourceFile ?? #filePath
+        let fixturePath = URL(fileURLWithPath: baseFile)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures", isDirectory: true)
+            .appendingPathComponent("sample.pdf", isDirectory: false)
+            .path
+
+        if fileManager.fileExists(atPath: fixturePath) {
+            return fixturePath
+        }
+
+        let testBundle = bundle ?? Bundle(for: BundleToken.self)
+        if let bundledPath = testBundle.path(forResource: "sample", ofType: "pdf")
+            ?? testBundle.path(forResource: "sample", ofType: "pdf", inDirectory: "Fixtures") {
+            return bundledPath
+        }
+
+        return fixturePath
     }
 
-    /// Default screenshot output directory (override with `TEST_RUNNER_QA_OUT`).
-    static func outputDir(_ name: String, env: [String: String] = ProcessInfo.processInfo.environment) -> String {
-        if let p = env["QA_OUT"], !p.isEmpty { return p }
-        return (NSTemporaryDirectory() as NSString).appendingPathComponent("comicp1-\(name)")
-    }
+    static func outputDir(
+        _ name: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        if let overrideDir = environment["QA_OUT"], !overrideDir.isEmpty {
+            return overrideDir
+        }
 
-    private final class FixtureAnchor {}
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("comicp1-\(name)", isDirectory: true)
+            .path
+    }
 }
 #endif

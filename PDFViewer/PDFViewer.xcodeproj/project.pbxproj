@@ -270,7 +270,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "# Fails Release builds when required config is missing or QA hooks leak (no silent demo/mock fallback).\n\"$SRCROOT/Scripts/verify_release_config.sh\"\n";
+			shellScript = "# Release build configuration gatekeeper\n\"$SRCROOT/Scripts/verify_release_config.sh\"\n";
 			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */
