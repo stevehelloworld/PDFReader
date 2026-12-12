@@ -232,7 +232,7 @@ struct ComicArchiveTests {
             directories: ["empty_dir"]
         )
 
-        let document = try ComicArchiveDocument(url: cbzURL)
+        let document = try ComicArchiveDocument(comicArchiveURL: cbzURL)
         #expect(document.pageCount == 3)
 
         let firstPage = try #require(document.page(at: 0) as? ComicImagePage)
@@ -302,14 +302,14 @@ struct ComicArchiveTests {
         try makeMinimalEncryptedZIP(localEncrypted: true, centralDirEncrypted: true)
             .write(to: localEncryptedURL)
         #expect(throws: ComicArchiveError.encrypted) {
-            _ = try ComicArchiveDocument(url: localEncryptedURL)
+            _ = try ComicArchiveDocument(comicArchiveURL: localEncryptedURL)
         }
 
         let centralOnlyEncryptedURL = dir.appendingPathComponent("central-encrypted.cbz")
         try makeMinimalEncryptedZIP(localEncrypted: false, centralDirEncrypted: true)
             .write(to: centralOnlyEncryptedURL)
         #expect(throws: ComicArchiveError.encrypted) {
-            _ = try ComicArchiveDocument(url: centralOnlyEncryptedURL)
+            _ = try ComicArchiveDocument(comicArchiveURL: centralOnlyEncryptedURL)
         }
     }
 
@@ -329,7 +329,7 @@ struct ComicArchiveTests {
         )
 
         #expect(throws: ComicArchiveError.noImages) {
-            _ = try ComicArchiveDocument(url: cbzURL)
+            _ = try ComicArchiveDocument(comicArchiveURL: cbzURL)
         }
     }
 }

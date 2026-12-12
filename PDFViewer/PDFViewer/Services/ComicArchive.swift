@@ -292,7 +292,7 @@ final class ComicArchiveDocument: PDFDocument {
         case found(CGSize)
     }
 
-    init(url: URL) throws {
+    init(comicArchiveURL url: URL) throws {
         try Self.inspectZIPHeaders(at: url)
 
         let archive: Archive

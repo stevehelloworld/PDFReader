@@ -95,7 +95,7 @@ enum PDFDocumentLoader {
 
     private static func openDocument(at url: URL) throws -> (document: PDFDocument, bookID: String?) {
         if ComicFileFormat.isCBZ(url: url) {
-            let document = try ComicArchiveDocument(url: url)
+            let document = try ComicArchiveDocument(comicArchiveURL: url)
             let bookID = BookIdentity.contentHashID(for: url)
             return (document, bookID)
         }
