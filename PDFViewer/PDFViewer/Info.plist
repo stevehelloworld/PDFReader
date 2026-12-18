@@ -36,6 +36,10 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>steveyeh.PDFViewer.cbz</string>
+				<string>public.cbz</string>
+				<string>org.comicbook.cbz</string>
+				<string>com.macitbetter.cbz-archive</string>
+				<string>cx.c3.cbz-archive</string>
 			</array>
 		</dict>
 	</array>
@@ -51,6 +55,42 @@
 			<string>Comic Book Archive (CBZ)</string>
 			<key>UTTypeIdentifier</key>
 			<string>steveyeh.PDFViewer.cbz</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>cbz</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Comic Book Archive (CBZ)</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.macitbetter.cbz-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>cbz</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Comic Book Archive (CBZ)</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.comicbook.cbz</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>

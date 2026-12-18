@@ -1108,7 +1108,7 @@ struct DocumentPicker: UIViewControllerRepresentable {
     var onPick: (URL) -> Void
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf, .cbz], asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: UTType.supportedDocumentTypes, asCopy: false)
         picker.delegate = context.coordinator
         picker.shouldShowFileExtensions = true
         picker.allowsMultipleSelection = false

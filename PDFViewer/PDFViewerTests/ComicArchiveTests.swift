@@ -332,4 +332,465 @@ struct ComicArchiveTests {
             _ = try ComicArchiveDocument(comicArchiveURL: cbzURL)
         }
     }
+
+    // MARK: - Raw ZIP / DEFLATE Test Helpers
+
+    private func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                let mask = UInt32(bitPattern: -Int32(crc & 1))
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask)
+            }
+        }
+        return ~crc
+    }
+
+    private func appendUInt16LE(_ buffer: inout Data, _ value: UInt16) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { buffer.append(contentsOf: $0) }
+    }
+
+    private func appendUInt32LE(_ buffer: inout Data, _ value: UInt32) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { buffer.append(contentsOf: $0) }
+    }
+
+    private func appendUInt64LE(_ buffer: inout Data, _ value: UInt64) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { buffer.append(contentsOf: $0) }
+    }
+
+    private func makeRawDEFLATEStoredBlock(_ payload: Data) -> Data {
+        precondition(payload.count <= Int(UInt16.max))
+        let len = UInt16(payload.count)
+        let nlen = ~len
+        var deflated = Data([0x01]) // BFINAL=1, BTYPE=00 (uncompressed stored block)
+        appendUInt16LE(&deflated, len)
+        appendUInt16LE(&deflated, nlen)
+        deflated.append(payload)
+        return deflated
+    }
+
+    private func makeRawSingleEntryZIP(
+        rawFileName: [UInt8],
+        storedPayload: Data,
+        compressionMethod: UInt16 = 0,
+        flags: UInt16 = 0x0800,
+        declaredUncompressedSize: UInt32? = nil,
+        crc32Value: UInt32? = nil
+    ) -> Data {
+        let compressedSize = UInt32(storedPayload.count)
+        let uncompressedSize = declaredUncompressedSize ?? UInt32(storedPayload.count)
+        let checksum = crc32Value ?? crc32(storedPayload)
+
+        var data = Data()
+
+        // Local File Header (30 bytes + filename + payload)
+        data.append(contentsOf: [0x50, 0x4B, 0x03, 0x04])
+        appendUInt16LE(&data, 20)
+        appendUInt16LE(&data, flags)
+        appendUInt16LE(&data, compressionMethod)
+        appendUInt16LE(&data, 0)
+        appendUInt16LE(&data, 0)
+        appendUInt32LE(&data, checksum)
+        appendUInt32LE(&data, compressedSize)
+        appendUInt32LE(&data, uncompressedSize)
+        appendUInt16LE(&data, UInt16(rawFileName.count))
+        appendUInt16LE(&data, 0)
+        data.append(contentsOf: rawFileName)
+        data.append(storedPayload)
+
+        let centralDirOffset = UInt32(data.count)
+
+        // Central Directory File Header (46 bytes + filename)
+        data.append(contentsOf: [0x50, 0x4B, 0x01, 0x02])
+        appendUInt16LE(&data, 20)
+        appendUInt16LE(&data, 20)
+        appendUInt16LE(&data, flags)
+        appendUInt16LE(&data, compressionMethod)
+        appendUInt16LE(&data, 0)
+        appendUInt16LE(&data, 0)
+        appendUInt32LE(&data, checksum)
+        appendUInt32LE(&data, compressedSize)
+        appendUInt32LE(&data, uncompressedSize)
+        appendUInt16LE(&data, UInt16(rawFileName.count))
+        appendUInt16LE(&data, 0)
+        appendUInt16LE(&data, 0)
+        appendUInt16LE(&data, 0)
+        appendUInt16LE(&data, 0)
+        appendUInt32LE(&data, 0)
+        appendUInt32LE(&data, 0)
+        data.append(contentsOf: rawFileName)
+
+        let centralDirSize = UInt32(data.count) - centralDirOffset
+
+        // End of Central Directory Record (22 bytes)
+        data.append(contentsOf: [0x50, 0x4B, 0x05, 0x06])
+        appendUInt16LE(&data, 0)
+        appendUInt16LE(&data, 0)
+        appendUInt16LE(&data, 1)
+        appendUInt16LE(&data, 1)
+        appendUInt32LE(&data, centralDirSize)
+        appendUInt32LE(&data, centralDirOffset)
+        appendUInt16LE(&data, 0)
+
+        return data
+    }
+
+    private func makeZIP64LocatorOverflowZIP(
+        zip64EOCDOffset: UInt64,
+        useSentinelEOCD: Bool,
+        zip64RecordRemainingSize: UInt64? = nil
+    ) -> Data {
+        var data = Data()
+
+        if let remainingSize = zip64RecordRemainingSize {
+            // 56-byte ZIP64 End of Central Directory Record at offset 0
+            data.append(contentsOf: [0x50, 0x4B, 0x06, 0x06])
+            appendUInt64LE(&data, remainingSize)
+            appendUInt16LE(&data, 45)
+            appendUInt16LE(&data, 45)
+            appendUInt32LE(&data, 0) // disk number
+            appendUInt32LE(&data, 0) // CD start disk
+            appendUInt64LE(&data, 0) // entries on disk
+            appendUInt64LE(&data, 0) // total entries
+            appendUInt64LE(&data, 0) // CD size
+            appendUInt64LE(&data, 0) // CD offset
+        } else {
+            data.append(contentsOf: [UInt8](repeating: 0, count: 32))
+        }
+
+        // 20-byte ZIP64 End of Central Directory Locator
+        data.append(contentsOf: [0x50, 0x4B, 0x06, 0x07])
+        appendUInt32LE(&data, 0) // disk with ZIP64 EOCD
+        appendUInt64LE(&data, zip64EOCDOffset)
+        appendUInt32LE(&data, 1) // total disks
+
+        // 22-byte EOCD
+        data.append(contentsOf: [0x50, 0x4B, 0x05, 0x06])
+        appendUInt16LE(&data, useSentinelEOCD ? 0xFFFF : 0)
+        appendUInt16LE(&data, useSentinelEOCD ? 0xFFFF : 0)
+        appendUInt16LE(&data, useSentinelEOCD ? 0xFFFF : 0)
+        appendUInt16LE(&data, useSentinelEOCD ? 0xFFFF : 0)
+        appendUInt32LE(&data, useSentinelEOCD ? 0xFFFF_FFFF : 0)
+        appendUInt32LE(&data, useSentinelEOCD ? 0xFFFF_FFFF : 0)
+        appendUInt16LE(&data, 0)
+
+        return data
+    }
+
+    // MARK: - #2 Extraction Bounds, reserveCapacity Cap & Probing Tests
+
+    @Test func reserveCapacityCapClampsLargeAndOverflowValues() {
+        #expect(ComicArchiveLimits.safeReserveCapacity(uncompressedSize: 0) == 0)
+        #expect(ComicArchiveLimits.safeReserveCapacity(uncompressedSize: 1024, maxReserveBytes: 0) == 0)
+        #expect(ComicArchiveLimits.safeReserveCapacity(uncompressedSize: 1024, maxReserveBytes: -1) == 0)
+        #expect(ComicArchiveLimits.safeReserveCapacity(uncompressedSize: 4096) == 4096)
+        #expect(
+            ComicArchiveLimits.safeReserveCapacity(
+                uncompressedSize: UInt64(ComicArchiveLimits.maxReserveCapacityBytes) + 123_456
+            ) == ComicArchiveLimits.maxReserveCapacityBytes
+        )
+        #expect(
+            ComicArchiveLimits.safeReserveCapacity(uncompressedSize: UInt64.max)
+                == ComicArchiveLimits.maxReserveCapacityBytes
+        )
+    }
+
+    @Test func extractEntryDataEnforcesDeclaredAndStreamedByteLimits() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Declared uncompressed size enforcement
+        let normalPayload = Data(repeating: 0x5A, count: 2048)
+        let normalURL = dir.appendingPathComponent("normal.cbz")
+        try makeCBZ(at: normalURL, files: [("page1.png", normalPayload)])
+        let normalArchive = try Archive(url: normalURL, accessMode: .read)
+        let normalEntry = try #require(normalArchive["page1.png"])
+
+        let extracted = try ComicArchiveDocument.extractEntryData(
+            entry: normalEntry,
+            in: normalArchive,
+            maxEntryBytes: 4096
+        )
+        #expect(extracted == normalPayload)
+
+        #expect(throws: ComicArchiveError.sizeLimitExceeded) {
+            _ = try ComicArchiveDocument.extractEntryData(
+                entry: normalEntry,
+                in: normalArchive,
+                maxEntryBytes: 1024
+            )
+        }
+
+        // 2. Spoofed header (claims 10 bytes, actually inflates to 4096 bytes)
+        let inflatedPayload = Data(repeating: 0x41, count: 4096)
+        let deflatedStream = makeRawDEFLATEStoredBlock(inflatedPayload)
+        let spoofedZIP = makeRawSingleEntryZIP(
+            rawFileName: Array("spoofed.png".utf8),
+            storedPayload: deflatedStream,
+            compressionMethod: 8,
+            declaredUncompressedSize: 10,
+            crc32Value: crc32(inflatedPayload)
+        )
+        let spoofedURL = dir.appendingPathComponent("spoofed.cbz")
+        try spoofedZIP.write(to: spoofedURL)
+
+        let spoofedArchive = try Archive(url: spoofedURL, accessMode: .read)
+        let spoofedEntry = try #require(spoofedArchive["spoofed.png"])
+        #expect(spoofedEntry.uncompressedSize == 10)
+
+        #expect(throws: ComicArchiveError.sizeLimitExceeded) {
+            _ = try ComicArchiveDocument.extractEntryData(
+                entry: spoofedEntry,
+                in: spoofedArchive,
+                maxEntryBytes: 512
+            )
+        }
+    }
+
+    @Test func cumulativeArchiveByteLimitThrowsSizeLimitExceeded() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let p1 = try makePNGData(width: 64, height: 64, red: 0.9, green: 0.2, blue: 0.2)
+        let p2 = try makePNGData(width: 64, height: 64, red: 0.2, green: 0.8, blue: 0.3)
+        let cbzURL = dir.appendingPathComponent("cumulative-cap.cbz")
+        try makeCBZ(at: cbzURL, files: [("01.png", p1), ("02.png", p2)])
+
+        #expect(throws: ComicArchiveError.sizeLimitExceeded) {
+            _ = try ComicArchiveDocument(comicArchiveURL: cbzURL, maxTotalBytes: 100)
+        }
+    }
+
+    @Test func probeImageSizeAbortsEarlyOnOversizedAndNonImageData() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let validPNG = try makePNGData(width: 64, height: 48, red: 0.2, green: 0.5, blue: 0.9)
+        var paddedPNG = validPNG
+        paddedPNG.append(Data(repeating: 0x00, count: 256 * 1024))
+
+        let nonImageBytes = Data(repeating: 0x00, count: 256 * 1024)
+        var fakePNGBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        fakePNGBytes.append(Data(repeating: 0x00, count: 256 * 1024))
+
+        let cbzURL = dir.appendingPathComponent("probe-bounds.cbz")
+        try makeCBZ(
+            at: cbzURL,
+            files: [
+                ("padded.png", paddedPNG),
+                ("nonimage.jpg", nonImageBytes),
+                ("fake-png.png", fakePNGBytes)
+            ]
+        )
+
+        let archive = try Archive(url: cbzURL, accessMode: .read)
+        let paddedEntry = try #require(archive["padded.png"])
+        let nonImageEntry = try #require(archive["nonimage.jpg"])
+        let fakePNGEntry = try #require(archive["fake-png.png"])
+
+        // 1. Valid PNG header aborts before reading trailing 256 KiB padding
+        var paddedBytesRead = 0
+        let probedSize = ComicArchiveDocument.probeImageSize(
+            entry: paddedEntry,
+            in: archive,
+            maxProbeBytes: 256 * 1024,
+            onChunkRead: { paddedBytesRead += $0 }
+        )
+        #expect(probedSize == CGSize(width: 64, height: 48))
+        #expect(paddedBytesRead > 0 && paddedBytesRead < paddedPNG.count)
+
+        // 2. Non-image zeros abort early without reading full 256 KiB
+        var nonImageBytesRead = 0
+        let nonImageResult = ComicArchiveDocument.probeImageSize(
+            entry: nonImageEntry,
+            in: archive,
+            maxProbeBytes: 64 * 1024,
+            onChunkRead: { nonImageBytesRead += $0 }
+        )
+        #expect(nonImageResult == nil)
+        #expect(nonImageBytesRead < nonImageBytes.count)
+
+        // 3. Fake PNG signature with no IHDR aborts at maxProbeBytes cap
+        var fakePNGBytesRead = 0
+        let fakePNGResult = ComicArchiveDocument.probeImageSize(
+            entry: fakePNGEntry,
+            in: archive,
+            maxProbeBytes: 32 * 1024,
+            onChunkRead: { fakePNGBytesRead += $0 }
+        )
+        #expect(fakePNGResult == nil)
+        #expect(fakePNGBytesRead <= 48 * 1024)
+
+        // 4. Oversized entry rejected immediately before streaming any bytes
+        var oversizedBytesRead = 0
+        let oversizedResult = ComicArchiveDocument.probeImageSize(
+            entry: paddedEntry,
+            in: archive,
+            maxEntryBytes: 10,
+            onChunkRead: { oversizedBytesRead += $0 }
+        )
+        #expect(oversizedResult == nil)
+        #expect(oversizedBytesRead == 0)
+    }
+
+    // MARK: - #3 ZIP64 Locator UInt64 Addition Overflow Tests
+
+    @Test func zip64LocatorOffsetOverflowDoesNotTrapAndRejectsCleanly() throws {
+        #expect(ComicArchiveDocument.checkedEndOffset(offset: UInt64.max - 10, length: 56, fileSize: 1024) == nil)
+        #expect(ComicArchiveDocument.checkedEndOffset(offset: UInt64.max, length: 1, fileSize: UInt64.max) == nil)
+        #expect(ComicArchiveDocument.checkedEndOffset(offset: 100, length: 56, fileSize: 156) == 156)
+        #expect(ComicArchiveDocument.checkedEndOffset(offset: 100, length: 57, fileSize: 156) == nil)
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let overflowSentinelURL = dir.appendingPathComponent("zip64-overflow-sentinel.cbz")
+        try makeZIP64LocatorOverflowZIP(zip64EOCDOffset: UInt64.max - 10, useSentinelEOCD: true)
+            .write(to: overflowSentinelURL)
+        #expect(throws: ComicArchiveError.unreadable) {
+            try ComicArchiveDocument.inspectZIPHeaders(at: overflowSentinelURL)
+        }
+
+        let overflowSmallEOCDURL = dir.appendingPathComponent("zip64-overflow-small.cbz")
+        try makeZIP64LocatorOverflowZIP(zip64EOCDOffset: UInt64.max - 10, useSentinelEOCD: false)
+            .write(to: overflowSmallEOCDURL)
+        #expect(throws: ComicArchiveError.unreadable) {
+            try ComicArchiveDocument.inspectZIPHeaders(at: overflowSmallEOCDURL)
+        }
+
+        let recordOverflowURL = dir.appendingPathComponent("zip64-record-overflow.cbz")
+        try makeZIP64LocatorOverflowZIP(
+            zip64EOCDOffset: 0,
+            useSentinelEOCD: true,
+            zip64RecordRemainingSize: UInt64.max - 4
+        ).write(to: recordOverflowURL)
+        #expect(throws: ComicArchiveError.unreadable) {
+            try ComicArchiveDocument.inspectZIPHeaders(at: recordOverflowURL)
+        }
+    }
+
+    // MARK: - #7 Non-UTF-8 CBZ Filename Decoding Tests
+
+    @Test func decodeNonUTF8FilenamesAndPreserveTrailBackslash() {
+        // UTF-8 (flagged and unflagged)
+        let utf8Bytes = Data("漫畫/第1話/01.jpg".utf8)
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(utf8Bytes, isUTF8FlagSet: true) == "漫畫/第1話/01.jpg")
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(utf8Bytes, isUTF8FlagSet: false) == "漫畫/第1話/01.jpg")
+
+        // Shift-JIS with 0x5C trail byte: "表" = 0x95 0x5C, "能" = 0x94 0x5C, "ソ" = 0x83 0x5C
+        let sjisFolderBytes = Data([0x95, 0x5C, 0x2F, 0x30, 0x31, 0x2E, 0x6A, 0x70, 0x67]) // 表/01.jpg
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(sjisFolderBytes, isUTF8FlagSet: false) == "表/01.jpg")
+
+        let sjisSingleFileBytes = Data([0x95, 0x5C, 0x2E, 0x6A, 0x70, 0x67]) // 表.jpg
+        let decodedSingle = ComicArchiveDocument.decodeAndNormalizeEntryPath(sjisSingleFileBytes, isUTF8FlagSet: false)
+        #expect(decodedSingle == "表.jpg")
+        #expect(!decodedSingle.contains("/"))
+        #expect(ComicArchiveDocument.shouldInclude(path: decodedSingle))
+
+        // Shift-JIS with Windows '\' separators AND 0x5C trail bytes: "表\能\ソ.png"
+        let sjisBackslashPathBytes = Data([
+            0x95, 0x5C,             // 表
+            0x5C,                   // '\'
+            0x94, 0x5C,             // 能
+            0x5C,                   // '\'
+            0x83, 0x5C,             // ソ
+            0x2E, 0x70, 0x6E, 0x67  // .png
+        ])
+        let rawDecodedSJIS = ComicArchiveDocument.decodeEntryFileName(sjisBackslashPathBytes, isUTF8FlagSet: false)
+        #expect(rawDecodedSJIS == "表\\能\\ソ.png")
+        let normalizedSJIS = ComicArchiveDocument.normalizeEntryPath(rawDecodedSJIS)
+        #expect(normalizedSJIS == "表/能/ソ.png")
+        #expect(ComicArchiveDocument.shouldInclude(path: normalizedSJIS))
+
+        // Big5 (including "許功蓋" 0x5C trail bytes)
+        let big5Basic = Data([0xA4, 0xA4, 0xA4, 0xE5, 0x2F, 0x30, 0x31, 0x2E, 0x6A, 0x70, 0x67]) // 中文/01.jpg
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(big5Basic, isUTF8FlagSet: false) == "中文/01.jpg")
+
+        let big5Comic = Data([0xBA, 0xA9, 0xB5, 0x65, 0x2F, 0x30, 0x31, 0x2E, 0x6A, 0x70, 0x67]) // 漫畫/01.jpg
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(big5Comic, isUTF8FlagSet: false) == "漫畫/01.jpg")
+
+        let big5BackslashTrail = Data([
+            0xB3, 0x5C, 0xA5, 0x5C, 0xBB, 0x5C, // 許功蓋
+            0x2F, 0x30, 0x31, 0x2E, 0x6A, 0x70, 0x67
+        ])
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(big5BackslashTrail, isUTF8FlagSet: false) == "許功蓋/01.jpg")
+
+        // GB18030 (2-byte and 4-byte)
+        let gb18030TwoByte = Data([0xFE, 0x9F, 0x2F, 0x30, 0x31, 0x2E, 0x6A, 0x70, 0x67]) // 䶮/01.jpg
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(gb18030TwoByte, isUTF8FlagSet: false) == "䶮/01.jpg")
+
+        let gb18030FourByte = Data([0x95, 0x32, 0x82, 0x36, 0x2F, 0x30, 0x31, 0x2E, 0x6A, 0x70, 0x67]) // 𠀀/01.jpg
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(gb18030FourByte, isUTF8FlagSet: false) == "𠀀/01.jpg")
+
+        // CP437
+        let cp437Bytes = Data([0x63, 0x61, 0x66, 0x82, 0x2F, 0x30, 0x31, 0x2E, 0x6A, 0x70, 0x67]) // café/01.jpg
+        #expect(ComicArchiveDocument.decodeAndNormalizeEntryPath(cp437Bytes, isUTF8FlagSet: false) == "café/01.jpg")
+    }
+
+    @Test func openCBZWithShiftJISFilenamePreservesTrailBackslashAndLoadsPage() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pngData = try makePNGData(width: 32, height: 48, red: 0.2, green: 0.4, blue: 0.8)
+        // Shift-JIS "表\ソ.png" with bit 11 unset (0x0000)
+        let sjisRawName: [UInt8] = [0x95, 0x5C, 0x5C, 0x83, 0x5C, 0x2E, 0x70, 0x6E, 0x67]
+        let zipData = makeRawSingleEntryZIP(
+            rawFileName: sjisRawName,
+            storedPayload: pngData,
+            compressionMethod: 0,
+            flags: 0x0000
+        )
+
+        let cbzURL = dir.appendingPathComponent("sjis-trail-backslash.cbz")
+        try zipData.write(to: cbzURL)
+
+        let document = try ComicArchiveDocument(comicArchiveURL: cbzURL)
+        #expect(document.pageCount == 1)
+
+        let page = try #require(document.page(at: 0) as? ComicImagePage)
+        #expect(page.entryPath == "表/ソ.png")
+        #expect(page.bounds(for: .mediaBox) == CGRect(x: 0, y: 0, width: 32, height: 48))
+
+        let thumb = page.thumbnail(of: CGSize(width: 32, height: 48), for: .mediaBox)
+        #if os(iOS)
+        let thumbCG = try #require(thumb.cgImage)
+        #elseif os(macOS)
+        var rect = CGRect(origin: .zero, size: CGSize(width: 32, height: 48))
+        let thumbCG = try #require(thumb.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+        #endif
+        #expect(thumbCG.width > 0)
+        #expect(thumbCG.height > 0)
+    }
+
+    // MARK: - #8 CBZ UTI Support Tests
+
+    @Test func supportedDocumentUTTypesIncludePDFAndCBZExtension() {
+        let supportedDocs = UTType.supportedDocumentTypes
+        let supportedCBZ = UTType.supportedCBZTypes
+
+        #expect(supportedDocs.contains(.pdf))
+        #expect(supportedDocs.contains(.cbz))
+        #expect(supportedCBZ.contains(.cbz))
+
+        if let cbzFromExt = UTType(filenameExtension: "cbz") {
+            #expect(ComicFileFormat.isCBZ(contentType: cbzFromExt))
+            #expect(supportedCBZ.contains(where: { cbzFromExt.conforms(to: $0) || $0 == cbzFromExt }))
+        }
+        #expect(
+            supportedCBZ.contains(where: { type in
+                type.preferredFilenameExtension?.lowercased() == "cbz"
+                    || (type.tags[.filenameExtension]?.contains(where: { $0.lowercased() == "cbz" }) == true)
+            })
+        )
+
+        #expect(ComicFileFormat.isCBZ(contentType: .cbz))
+        #expect(!ComicFileFormat.isCBZ(contentType: .pdf))
+        #expect(ComicFileFormat.isSupportedDocument(url: URL(fileURLWithPath: "/tmp/book.pdf")))
+        #expect(ComicFileFormat.isSupportedDocument(url: URL(fileURLWithPath: "/tmp/comic.cbz")))
+        #expect(!ComicFileFormat.isSupportedDocument(url: URL(fileURLWithPath: "/tmp/notes.txt")))
+    }
 }

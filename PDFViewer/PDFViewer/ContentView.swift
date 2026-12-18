@@ -911,7 +911,7 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         #if os(macOS)
-        .onDrop(of: [UTType.fileURL, UTType.pdf, UTType.cbz], isTargeted: nil) { providers in
+        .onDrop(of: [UTType.fileURL] + UTType.supportedDocumentTypes, isTargeted: nil) { providers in
             handleDrop(providers: providers)
         }
         #endif
@@ -1401,7 +1401,7 @@ struct ContentView: View {
     private func openFile() {
         #if os(macOS)
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf, .cbz]
+        panel.allowedContentTypes = UTType.supportedDocumentTypes
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {

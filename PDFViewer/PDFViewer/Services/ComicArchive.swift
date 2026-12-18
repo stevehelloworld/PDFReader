@@ -1,3 +1,4 @@
+import CoreFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -15,15 +16,54 @@ import AppKit
 
 extension UTType {
     static let cbz = UTType(importedAs: "steveyeh.PDFViewer.cbz", conformingTo: .zip)
+
+    static var supportedCBZTypes: [UTType] {
+        var candidates: [UTType] = [.cbz]
+        if let preferred = UTType(filenameExtension: "cbz", conformingTo: .data) {
+            candidates.append(preferred)
+        }
+        if let generic = UTType(filenameExtension: "cbz") {
+            candidates.append(generic)
+        }
+        for identifier in ["com.macitbetter.cbz-archive", "org.comicbook.cbz", "public.cbz", "cx.c3.cbz-archive"] {
+            if let type = UTType(identifier) {
+                candidates.append(type)
+            }
+        }
+        candidates.append(contentsOf: UTType.types(tag: "cbz", tagClass: .filenameExtension, conformingTo: nil))
+
+        var deduplicated: [UTType] = []
+        var seenIdentifiers: Set<String> = []
+        for type in candidates {
+            if seenIdentifiers.insert(type.identifier).inserted {
+                deduplicated.append(type)
+            }
+        }
+        return deduplicated
+    }
+
+    static var supportedDocumentTypes: [UTType] {
+        [.pdf] + supportedCBZTypes
+    }
 }
 
 enum ComicFileFormat {
+    static func isCBZ(contentType: UTType) -> Bool {
+        if contentType.preferredFilenameExtension?.lowercased() == "cbz" {
+            return true
+        }
+        if contentType.tags[.filenameExtension]?.contains(where: { $0.lowercased() == "cbz" }) == true {
+            return true
+        }
+        return UTType.supportedCBZTypes.contains { contentType.conforms(to: $0) }
+    }
+
     static func isCBZ(url: URL) -> Bool {
         if url.pathExtension.lowercased() == "cbz" {
             return true
         }
         if let contentType = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType,
-           contentType.conforms(to: .cbz) {
+           isCBZ(contentType: contentType) {
             return true
         }
         return false
@@ -35,18 +75,37 @@ enum ComicFileFormat {
             return true
         }
         if let contentType = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType {
-            return contentType.conforms(to: .pdf) || contentType.conforms(to: .cbz)
+            return contentType.conforms(to: .pdf) || isCBZ(contentType: contentType)
         }
         return false
     }
 }
 
-// MARK: - Errors
+// MARK: - Safety Limits & Errors
+
+enum ComicArchiveLimits {
+    static let maxEntryUncompressedBytes: Int = 64 * 1024 * 1024
+    static let maxTotalUncompressedBytes: UInt64 = 512 * 1024 * 1024
+    static let maxReserveCapacityBytes: Int = 16 * 1024 * 1024
+    static let maxProbeBytes: Int = 2 * 1024 * 1024
+    static let nonImageBailMinBytes: Int = 4 * 1024
+
+    static func safeReserveCapacity(
+        uncompressedSize: UInt64,
+        maxReserveBytes: Int = maxReserveCapacityBytes
+    ) -> Int {
+        guard maxReserveBytes > 0, uncompressedSize > 0 else {
+            return 0
+        }
+        return Int(min(uncompressedSize, UInt64(maxReserveBytes)))
+    }
+}
 
 enum ComicArchiveError: LocalizedError, Equatable {
     case encrypted
     case multiVolume
     case noImages
+    case sizeLimitExceeded
     case unreadable
 
     var errorDescription: String? {
@@ -57,6 +116,8 @@ enum ComicArchiveError: LocalizedError, Equatable {
             return String(localized: "不支援分卷壓縮的 CBZ 檔案")
         case .noImages:
             return String(localized: "此 CBZ 檔案中沒有可顯示的圖片")
+        case .sizeLimitExceeded:
+            return String(localized: "CBZ 檔案超過大小安全上限，無法開啟")
         case .unreadable:
             return String(localized: "無效的 CBZ 檔案或檔案已損壞")
         }
@@ -77,12 +138,19 @@ final class ComicArchiveReader: @unchecked Sendable {
     private let lock = NSLock()
     private var archive: Archive?
     private let entriesByPath: [String: Entry]
+    private let maxEntryBytes: Int
     private let imageCache = NSCache<NSString, CachedCGImage>()
 
-    init(archiveURL: URL, archive: Archive, entriesByPath: [String: Entry]) {
+    init(
+        archiveURL: URL,
+        archive: Archive,
+        entriesByPath: [String: Entry],
+        maxEntryBytes: Int = ComicArchiveLimits.maxEntryUncompressedBytes
+    ) {
         self.archiveURL = archiveURL
         self.archive = archive
         self.entriesByPath = entriesByPath
+        self.maxEntryBytes = maxEntryBytes
         imageCache.countLimit = 40
         #if os(iOS)
         imageCache.totalCostLimit = 128 * 1024 * 1024
@@ -107,14 +175,11 @@ final class ComicArchiveReader: @unchecked Sendable {
             archive = activeArchive
         }
 
-        var data = Data()
-        if entry.uncompressedSize > 0, entry.uncompressedSize <= UInt64(Int.max / 4) {
-            data.reserveCapacity(Int(entry.uncompressedSize))
-        }
-        _ = try activeArchive.extract(entry, consumer: { chunk in
-            data.append(chunk)
-        })
-        return data
+        return try ComicArchiveDocument.extractEntryData(
+            entry: entry,
+            in: activeArchive,
+            maxEntryBytes: maxEntryBytes
+        )
     }
 
     func decodedImage(for entryPath: String, maxPixelSize: Int) -> CGImage? {
@@ -257,17 +322,19 @@ final class ComicImagePage: PDFPage {
         if let reader {
             return reader.decodedImage(for: entryPath, maxPixelSize: maxPixelSize)
         }
-        guard let archive = try? Archive(url: archiveURL, accessMode: .read),
-              let entry = archive[entryPath]
-        else {
+        guard let archive = try? Archive(url: archiveURL, accessMode: .read) else {
             return nil
         }
-        var data = Data()
-        do {
-            _ = try archive.extract(entry, consumer: { chunk in
-                data.append(chunk)
-            })
-        } catch {
+        let matchedEntry: Entry? = archive[entryPath] ?? archive.first(where: { entry in
+            entry.type == .file &&
+            ComicArchiveDocument.decodeAndNormalizeEntryPath(
+                ComicArchiveDocument.rawFileNameData(for: entry),
+                isUTF8FlagSet: false
+            ) == entryPath
+        })
+        guard let entry = matchedEntry,
+              let data = try? ComicArchiveDocument.extractEntryData(entry: entry, in: archive)
+        else {
             return nil
         }
         return ComicArchiveReader.downsampleImage(from: data, maxPixelSize: maxPixelSize)
@@ -288,12 +355,24 @@ final class ComicArchiveDocument: PDFDocument {
     let archiveURL: URL
     let reader: ComicArchiveReader
 
-    private enum HeaderProbeAbort: Error {
-        case found(CGSize)
+    struct ZIPCentralDirectoryEntryMetadata {
+        let rawFileName: Data
+        let isUTF8FlagSet: Bool
     }
 
-    init(comicArchiveURL url: URL) throws {
-        try Self.inspectZIPHeaders(at: url)
+    private enum HeaderProbeAbort: Error {
+        case found(CGSize)
+        case limitExceeded
+        case nonImage
+    }
+
+    init(
+        comicArchiveURL url: URL,
+        maxEntryBytes: Int = ComicArchiveLimits.maxEntryUncompressedBytes,
+        maxTotalBytes: UInt64 = ComicArchiveLimits.maxTotalUncompressedBytes,
+        maxProbeBytes: Int = ComicArchiveLimits.maxProbeBytes
+    ) throws {
+        let centralDirectoryMetadata = try Self.inspectZIPHeadersWithMetadata(at: url)
 
         let archive: Archive
         do {
@@ -302,11 +381,11 @@ final class ComicArchiveDocument: PDFDocument {
             throw ComicArchiveError.unreadable
         }
 
-        var rawEntriesByPath: [String: Entry] = [:]
-        for entry in archive {
-            guard entry.type == .file, entry.uncompressedSize > 0 else { continue }
-            rawEntriesByPath[entry.path] = entry
-        }
+        let rawEntriesByPath = try Self.collectFileEntries(
+            from: archive,
+            centralDirectoryMetadata: centralDirectoryMetadata,
+            maxTotalBytes: maxTotalBytes
+        )
 
         let sortedPaths = Self.filterAndSort(paths: Array(rawEntriesByPath.keys))
         guard !sortedPaths.isEmpty else {
@@ -318,10 +397,35 @@ final class ComicArchiveDocument: PDFDocument {
         validEntriesByPath.reserveCapacity(sortedPaths.count)
         probedPages.reserveCapacity(sortedPaths.count)
 
+        var totalProbedBytes: UInt64 = 0
         for path in sortedPaths {
             guard let entry = rawEntriesByPath[path] else { continue }
+            guard totalProbedBytes <= maxTotalBytes else {
+                throw ComicArchiveError.sizeLimitExceeded
+            }
+            let remainingBudget = maxTotalBytes - totalProbedBytes
+            let entryProbeCap = Int(min(UInt64(maxProbeBytes), remainingBudget))
+            var probeOverflowedTotal = false
+
             let size: CGSize? = autoreleasepool {
-                Self.probeImageSize(entry: entry, in: archive)
+                Self.probeImageSize(
+                    entry: entry,
+                    in: archive,
+                    maxEntryBytes: maxEntryBytes,
+                    maxProbeBytes: entryProbeCap,
+                    onChunkRead: { chunkCount in
+                        let (nextTotal, overflow) = totalProbedBytes.addingReportingOverflow(UInt64(chunkCount))
+                        if overflow || nextTotal > maxTotalBytes {
+                            totalProbedBytes = maxTotalBytes
+                            probeOverflowedTotal = true
+                        } else {
+                            totalProbedBytes = nextTotal
+                        }
+                    }
+                )
+            }
+            if probeOverflowedTotal {
+                throw ComicArchiveError.sizeLimitExceeded
             }
             if let size {
                 validEntriesByPath[path] = entry
@@ -337,7 +441,8 @@ final class ComicArchiveDocument: PDFDocument {
         self.reader = ComicArchiveReader(
             archiveURL: url,
             archive: archive,
-            entriesByPath: validEntriesByPath
+            entriesByPath: validEntriesByPath,
+            maxEntryBytes: maxEntryBytes
         )
 
         super.init()
@@ -353,6 +458,150 @@ final class ComicArchiveDocument: PDFDocument {
         }
     }
 
+    // MARK: - Filename Decoding & Path Normalization
+
+    // Use dosJapanese (CP932) rather than CFStringEncodings.shiftJIS so ASCII 0x5C stays '\' instead of '¥'.
+    private static let shiftJISEncoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosJapanese.rawValue))
+    )
+    private static let big5Encoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue))
+    )
+    private static let gb18030Encoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+    )
+    private static let cp437Encoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosLatinUS.rawValue))
+    )
+
+    private static func containsPUACharacters(_ string: String) -> Bool {
+        string.unicodeScalars.contains { (0xE000...0xF8FF).contains($0.value) }
+    }
+
+    private static func containsHalfWidthKatakana(_ string: String) -> Bool {
+        string.unicodeScalars.contains { (0xFF61...0xFF9F).contains($0.value) }
+    }
+
+    static func decodeEntryFileName(_ rawBytes: Data, isUTF8FlagSet: Bool) -> String {
+        guard !rawBytes.isEmpty else { return "" }
+
+        if isUTF8FlagSet, let utf8 = String(data: rawBytes, encoding: .utf8) {
+            return utf8
+        }
+
+        if let utf8 = String(data: rawBytes, encoding: .utf8) {
+            return utf8
+        }
+
+        var degradedShiftJISCandidate: String?
+        for encoding in [shiftJISEncoding, big5Encoding, gb18030Encoding] {
+            guard let decoded = String(data: rawBytes, encoding: encoding) else { continue }
+            if encoding == shiftJISEncoding,
+               containsHalfWidthKatakana(decoded) || containsPUACharacters(decoded) {
+                if degradedShiftJISCandidate == nil {
+                    degradedShiftJISCandidate = decoded
+                }
+                continue
+            }
+            if !containsPUACharacters(decoded) {
+                return decoded
+            }
+        }
+
+        if let degradedShiftJISCandidate {
+            return degradedShiftJISCandidate
+        }
+
+        if let cp437 = String(data: rawBytes, encoding: cp437Encoding) {
+            return cp437
+        }
+
+        return String(decoding: rawBytes, as: UTF8.self)
+    }
+
+    static func normalizeEntryPath(_ decodedPath: String) -> String {
+        decodedPath.replacingOccurrences(of: "\\", with: "/")
+    }
+
+    static func decodeAndNormalizeEntryPath(_ rawBytes: Data, isUTF8FlagSet: Bool) -> String {
+        normalizeEntryPath(decodeEntryFileName(rawBytes, isUTF8FlagSet: isUTF8FlagSet))
+    }
+
+    static func rawFileNameData(for entry: Entry) -> Data {
+        if let latin1Data = entry.path(using: .isoLatin1).data(using: .isoLatin1), !latin1Data.isEmpty {
+            return latin1Data
+        }
+        return Data(entry.path.utf8)
+    }
+
+    private static func collectFileEntries(
+        from archive: Archive,
+        centralDirectoryMetadata: [ZIPCentralDirectoryEntryMetadata],
+        maxTotalBytes: UInt64
+    ) throws -> [String: Entry] {
+        var utf8FlagByRawName: [Data: Bool] = [:]
+        utf8FlagByRawName.reserveCapacity(centralDirectoryMetadata.count)
+        for item in centralDirectoryMetadata {
+            utf8FlagByRawName[item.rawFileName] = item.isUTF8FlagSet
+        }
+
+        var entriesByPath: [String: Entry] = [:]
+        var totalDeclaredBytes: UInt64 = 0
+
+        for (index, entry) in archive.enumerated() {
+            let rawName = rawFileNameData(for: entry)
+            let isUTF8FlagSet: Bool
+            if centralDirectoryMetadata.indices.contains(index),
+               centralDirectoryMetadata[index].rawFileName == rawName {
+                isUTF8FlagSet = centralDirectoryMetadata[index].isUTF8FlagSet
+            } else {
+                isUTF8FlagSet = utf8FlagByRawName[rawName] ?? false
+            }
+
+            let decodedPath = decodeAndNormalizeEntryPath(rawName, isUTF8FlagSet: isUTF8FlagSet)
+            guard entry.type == .file, entry.uncompressedSize > 0 else { continue }
+
+            let (nextTotal, overflow) = totalDeclaredBytes.addingReportingOverflow(entry.uncompressedSize)
+            guard !overflow, nextTotal <= maxTotalBytes else {
+                throw ComicArchiveError.sizeLimitExceeded
+            }
+            totalDeclaredBytes = nextTotal
+
+            entriesByPath[decodedPath] = entry
+        }
+
+        return entriesByPath
+    }
+
+    static func extractEntryData(
+        entry: Entry,
+        in archive: Archive,
+        maxEntryBytes: Int = ComicArchiveLimits.maxEntryUncompressedBytes,
+        maxReserveBytes: Int = ComicArchiveLimits.maxReserveCapacityBytes
+    ) throws -> Data {
+        guard maxEntryBytes > 0, entry.uncompressedSize <= UInt64(maxEntryBytes) else {
+            throw ComicArchiveError.sizeLimitExceeded
+        }
+
+        var data = Data()
+        let reserveBytes = ComicArchiveLimits.safeReserveCapacity(
+            uncompressedSize: entry.uncompressedSize,
+            maxReserveBytes: min(maxReserveBytes, maxEntryBytes)
+        )
+        if reserveBytes > 0 {
+            data.reserveCapacity(reserveBytes)
+        }
+
+        _ = try archive.extract(entry, consumer: { chunk in
+            let (nextCount, overflow) = data.count.addingReportingOverflow(chunk.count)
+            guard !overflow, nextCount <= maxEntryBytes else {
+                throw ComicArchiveError.sizeLimitExceeded
+            }
+            data.append(chunk)
+        })
+        return data
+    }
+
     // MARK: - Pure Filtering & Natural Sorting
 
     static func shouldInclude(path: String) -> Bool {
@@ -361,7 +610,7 @@ final class ComicArchiveDocument: PDFDocument {
             return false
         }
 
-        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        let normalized = normalizeEntryPath(trimmed)
         let components = normalized.split(separator: "/", omittingEmptySubsequences: true)
         guard let fileNameSub = components.last else { return false }
 
@@ -396,15 +645,15 @@ final class ComicArchiveDocument: PDFDocument {
     // MARK: - Library Thumbnail Helper
 
     static func thumbnail(at url: URL, pageIndex: Int, size: CGSize) -> PlatformImage? {
-        guard (try? inspectZIPHeaders(at: url)) != nil,
-              let archive = try? Archive(url: url, accessMode: .read)
+        guard let centralDirectoryMetadata = try? inspectZIPHeadersWithMetadata(at: url),
+              let archive = try? Archive(url: url, accessMode: .read),
+              let entriesByPath = try? collectFileEntries(
+                  from: archive,
+                  centralDirectoryMetadata: centralDirectoryMetadata,
+                  maxTotalBytes: ComicArchiveLimits.maxTotalUncompressedBytes
+              )
         else {
             return nil
-        }
-
-        var entriesByPath: [String: Entry] = [:]
-        for entry in archive where entry.type == .file && entry.uncompressedSize > 0 {
-            entriesByPath[entry.path] = entry
         }
 
         let sortedPaths = filterAndSort(paths: Array(entriesByPath.keys))
@@ -424,12 +673,7 @@ final class ComicArchiveDocument: PDFDocument {
 
         for idx in candidateIndices {
             guard let entry = entriesByPath[sortedPaths[idx]] else { continue }
-            var data = Data()
-            do {
-                _ = try archive.extract(entry, consumer: { chunk in
-                    data.append(chunk)
-                })
-            } catch {
+            guard let data = try? extractEntryData(entry: entry, in: archive) else {
                 continue
             }
             guard let cgImage = ComicArchiveReader.downsampleImage(from: data, maxPixelSize: maxPixelSize) else {
@@ -459,23 +703,64 @@ final class ComicArchiveDocument: PDFDocument {
 
     // MARK: - ImageIO Header Probing
 
-    private static func probeImageSize(entry: Entry, in archive: Archive) -> CGSize? {
+    static func probeImageSize(
+        entry: Entry,
+        in archive: Archive,
+        maxEntryBytes: Int = ComicArchiveLimits.maxEntryUncompressedBytes,
+        maxProbeBytes: Int = ComicArchiveLimits.maxProbeBytes,
+        onChunkRead: ((Int) -> Void)? = nil
+    ) -> CGSize? {
+        guard maxEntryBytes > 0,
+              maxProbeBytes > 0,
+              entry.uncompressedSize <= UInt64(maxEntryBytes)
+        else {
+            return nil
+        }
+
         let source = CGImageSourceCreateIncremental(nil)
         var accumulated = Data()
-        if entry.uncompressedSize > 0, entry.uncompressedSize <= 64 * 1024 {
-            accumulated.reserveCapacity(Int(entry.uncompressedSize))
+        let reserveBytes = ComicArchiveLimits.safeReserveCapacity(
+            uncompressedSize: entry.uncompressedSize,
+            maxReserveBytes: min(64 * 1024, maxProbeBytes)
+        )
+        if reserveBytes > 0 {
+            accumulated.reserveCapacity(reserveBytes)
         }
 
         do {
             _ = try archive.extract(entry, consumer: { chunk in
-                accumulated.append(chunk)
+                onChunkRead?(chunk.count)
+                let remaining = maxProbeBytes - accumulated.count
+                guard remaining > 0 else {
+                    throw HeaderProbeAbort.limitExceeded
+                }
+
+                if chunk.count <= remaining {
+                    accumulated.append(chunk)
+                } else {
+                    accumulated.append(chunk.prefix(remaining))
+                }
+
                 CGImageSourceUpdateData(source, accumulated as CFData, false)
                 if accumulated.count >= 24, let size = readImageDimensions(from: source) {
                     throw HeaderProbeAbort.found(size)
                 }
+
+                if accumulated.count >= ComicArchiveLimits.nonImageBailMinBytes {
+                    let status = CGImageSourceGetStatus(source)
+                    if status == .statusUnknownType || status == .statusInvalidData || CGImageSourceGetType(source) == nil {
+                        throw HeaderProbeAbort.nonImage
+                    }
+                }
+
+                if accumulated.count >= maxProbeBytes {
+                    throw HeaderProbeAbort.limitExceeded
+                }
             })
         } catch HeaderProbeAbort.found(let size) {
             return size
+        } catch HeaderProbeAbort.limitExceeded, HeaderProbeAbort.nonImage {
+            return nil
         } catch {
             return nil
         }
@@ -517,7 +802,19 @@ final class ComicArchiveDocument: PDFDocument {
         return false
     }
 
+    static func checkedEndOffset(offset: UInt64, length: UInt64, fileSize: UInt64) -> UInt64? {
+        let (end, overflow) = offset.addingReportingOverflow(length)
+        guard !overflow, end <= fileSize else {
+            return nil
+        }
+        return end
+    }
+
     static func inspectZIPHeaders(at url: URL) throws {
+        _ = try inspectZIPHeadersWithMetadata(at: url)
+    }
+
+    static func inspectZIPHeadersWithMetadata(at url: URL) throws -> [ZIPCentralDirectoryEntryMetadata] {
         if isMultiVolumeFileName(url.lastPathComponent) {
             throw ComicArchiveError.multiVolume
         }
@@ -605,6 +902,13 @@ final class ComicArchiveDocument: PDFDocument {
 
         var cdOffset = eocdCDOffset
         var cdSize = eocdCDSize
+        let needsZIP64 = eocdDiskNumber == 0xFFFF
+            || eocdCDStartDisk == 0xFFFF
+            || eocdDiskEntries == 0xFFFF
+            || eocdTotalEntries == 0xFFFF
+            || eocdCDSize == 0xFFFFFFFF
+            || eocdCDOffset == 0xFFFFFFFF
+        var resolvedZIP64EOCD = false
 
         // Check ZIP64 EOCD Locator if sentinel values are present or locator exists before EOCD.
         if eocdFileOffset >= 20,
@@ -617,25 +921,43 @@ final class ComicArchiveDocument: PDFDocument {
             if zip64TotalDisks > 1 || zip64DiskWithEOCD != 0 {
                 throw ComicArchiveError.multiVolume
             }
-            if zip64EOCDOffset + 56 <= fileSize,
-               let z64 = readBytes(from: handle, offset: zip64EOCDOffset, count: 56),
-               z64.count == 56,
-               z64[0] == 0x50, z64[1] == 0x4B, z64[2] == 0x06, z64[3] == 0x06 {
-                let z64Disk = readUInt32LE(z64, at: 16)
-                let z64CDDisk = readUInt32LE(z64, at: 20)
-                let z64DiskEntries = readUInt64LE(z64, at: 24)
-                let z64TotalEntries = readUInt64LE(z64, at: 32)
-                if z64Disk != 0 || z64CDDisk != 0 || z64DiskEntries != z64TotalEntries {
-                    throw ComicArchiveError.multiVolume
-                }
-                cdSize = readUInt64LE(z64, at: 40)
-                cdOffset = readUInt64LE(z64, at: 48)
+            guard checkedEndOffset(offset: zip64EOCDOffset, length: 56, fileSize: fileSize) != nil,
+                  let z64 = readBytes(from: handle, offset: zip64EOCDOffset, count: 56),
+                  z64.count == 56,
+                  z64[0] == 0x50, z64[1] == 0x4B, z64[2] == 0x06, z64[3] == 0x06
+            else {
+                throw ComicArchiveError.unreadable
             }
+
+            let z64RemainingSize = readUInt64LE(z64, at: 4)
+            let (z64RecordTotal, recordOverflow) = z64RemainingSize.addingReportingOverflow(12)
+            guard !recordOverflow,
+                  z64RemainingSize >= 44,
+                  checkedEndOffset(offset: zip64EOCDOffset, length: z64RecordTotal, fileSize: fileSize) != nil
+            else {
+                throw ComicArchiveError.unreadable
+            }
+
+            let z64Disk = readUInt32LE(z64, at: 16)
+            let z64CDDisk = readUInt32LE(z64, at: 20)
+            let z64DiskEntries = readUInt64LE(z64, at: 24)
+            let z64TotalEntries = readUInt64LE(z64, at: 32)
+            if z64Disk != 0 || z64CDDisk != 0 || z64DiskEntries != z64TotalEntries {
+                throw ComicArchiveError.multiVolume
+            }
+            cdSize = readUInt64LE(z64, at: 40)
+            cdOffset = readUInt64LE(z64, at: 48)
+            resolvedZIP64EOCD = true
+        }
+
+        if needsZIP64 && !resolvedZIP64EOCD {
+            throw ComicArchiveError.unreadable
         }
 
         let maxCentralDirBytes: UInt64 = 64 * 1024 * 1024
-        let (cdEnd, overflow) = cdOffset.addingReportingOverflow(cdSize)
-        guard !overflow, cdEnd <= fileSize, cdSize <= maxCentralDirBytes else {
+        guard checkedEndOffset(offset: cdOffset, length: cdSize, fileSize: fileSize) != nil,
+              cdSize <= maxCentralDirBytes
+        else {
             throw ComicArchiveError.unreadable
         }
 
@@ -646,6 +968,7 @@ final class ComicArchiveDocument: PDFDocument {
             throw ComicArchiveError.unreadable
         }
 
+        var centralDirectoryMetadata: [ZIPCentralDirectoryEntryMetadata] = []
         var pos = 0
         var localHeadersChecked = 0
         while pos + 46 <= cdData.count {
@@ -670,7 +993,7 @@ final class ComicArchiveDocument: PDFDocument {
             let localHeaderOffset32 = readUInt32LE(cdData, at: pos + 42)
             if localHeaderOffset32 != 0xFFFFFFFF, localHeadersChecked < 2048 {
                 let localOffset = UInt64(localHeaderOffset32)
-                if localOffset + 30 <= fileSize,
+                if checkedEndOffset(offset: localOffset, length: 30, fileSize: fileSize) != nil,
                    let localHeader = readBytes(from: handle, offset: localOffset, count: 30),
                    localHeader.count == 30,
                    localHeader[0] == 0x50, localHeader[1] == 0x4B,
@@ -690,8 +1013,18 @@ final class ComicArchiveDocument: PDFDocument {
             guard recordSize >= 46, pos + recordSize <= cdData.count else {
                 throw ComicArchiveError.unreadable
             }
+
+            let rawFileName = Data(cdData[(pos + 46)..<(pos + 46 + fileNameLen)])
+            centralDirectoryMetadata.append(
+                ZIPCentralDirectoryEntryMetadata(
+                    rawFileName: rawFileName,
+                    isUTF8FlagSet: (flags & 0x0800) != 0
+                )
+            )
             pos += recordSize
         }
+
+        return centralDirectoryMetadata
     }
 
     private static func readBytes(from handle: FileHandle, offset: UInt64, count: Int) -> [UInt8]? {
@@ -746,7 +1079,7 @@ final class ComicArchiveDocument: PDFDocument {
     }
 
     static func materializeCachedPDF(from cbzURL: URL) throws -> URL {
-        try inspectZIPHeaders(at: cbzURL)
+        let centralDirectoryMetadata = try inspectZIPHeadersWithMetadata(at: cbzURL)
 
         let destinationURL = try cachedPDFURL(for: cbzURL)
         let fm = FileManager.default
@@ -765,10 +1098,11 @@ final class ComicArchiveDocument: PDFDocument {
             throw ComicArchiveError.unreadable
         }
 
-        var entriesByPath: [String: Entry] = [:]
-        for entry in archive where entry.type == .file && entry.uncompressedSize > 0 {
-            entriesByPath[entry.path] = entry
-        }
+        let entriesByPath = try collectFileEntries(
+            from: archive,
+            centralDirectoryMetadata: centralDirectoryMetadata,
+            maxTotalBytes: ComicArchiveLimits.maxTotalUncompressedBytes
+        )
 
         let sortedPaths = filterAndSort(paths: Array(entriesByPath.keys))
         guard !sortedPaths.isEmpty else {
@@ -788,18 +1122,34 @@ final class ComicArchiveDocument: PDFDocument {
         }
 
         var writtenPages = 0
+        var cumulativeExtractedBytes: UInt64 = 0
 
         for path in sortedPaths {
             guard let entry = entriesByPath[path] else { continue }
+            guard cumulativeExtractedBytes < ComicArchiveLimits.maxTotalUncompressedBytes else {
+                throw ComicArchiveError.sizeLimitExceeded
+            }
+            let remainingBudget = ComicArchiveLimits.maxTotalUncompressedBytes - cumulativeExtractedBytes
+            let entryBudget = Int(min(UInt64(ComicArchiveLimits.maxEntryUncompressedBytes), remainingBudget))
+            var hitSizeLimit = false
+
             autoreleasepool {
-                var data = Data()
+                let data: Data
                 do {
-                    _ = try archive.extract(entry, consumer: { chunk in
-                        data.append(chunk)
-                    })
+                    data = try extractEntryData(entry: entry, in: archive, maxEntryBytes: entryBudget)
+                } catch ComicArchiveError.sizeLimitExceeded {
+                    hitSizeLimit = true
+                    return
                 } catch {
                     return
                 }
+
+                let (nextTotal, overflow) = cumulativeExtractedBytes.addingReportingOverflow(UInt64(data.count))
+                if overflow || nextTotal > ComicArchiveLimits.maxTotalUncompressedBytes {
+                    hitSizeLimit = true
+                    return
+                }
+                cumulativeExtractedBytes = nextTotal
 
                 let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
                 guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
@@ -838,6 +1188,10 @@ final class ComicArchiveDocument: PDFDocument {
                 pdfContext.draw(image, in: mediaBox)
                 pdfContext.endPDFPage()
                 writtenPages += 1
+            }
+
+            if hitSizeLimit {
+                throw ComicArchiveError.sizeLimitExceeded
             }
         }
 
