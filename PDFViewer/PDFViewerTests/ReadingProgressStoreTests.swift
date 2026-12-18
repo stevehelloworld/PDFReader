@@ -540,23 +540,30 @@ struct ReadingProgressStoreTests {
 
         // Initial restore changing page (1 -> 42): suppressed once, then user turns record.
         guardState.suppress(targetPage: 42, currentPage: 1)
-        #expect(!guardState.shouldRecord(newPage: 42))
-        #expect(guardState.shouldRecord(newPage: 43))
-        #expect(guardState.shouldRecord(newPage: 42))
+        let r1 = guardState.shouldRecord(newPage: 42)
+        #expect(!r1)
+        let r2 = guardState.shouldRecord(newPage: 43)
+        #expect(r2)
+        let r3 = guardState.shouldRecord(newPage: 42)
+        #expect(r3)
 
         // Initial restore to same page (1 -> 1): onChange won't fire, so first user turn must record.
         guardState.suppress(targetPage: 1, currentPage: 1)
         #expect(guardState.suppressedPage == nil)
-        #expect(guardState.shouldRecord(newPage: 2))
+        let r4 = guardState.shouldRecord(newPage: 2)
+        #expect(r4)
 
         // External KVS update (10 -> 25): suppressed once, subsequent user turn records.
         guardState.suppress(targetPage: 25, currentPage: 10)
-        #expect(!guardState.shouldRecord(newPage: 25))
-        #expect(guardState.shouldRecord(newPage: 26))
+        let r5 = guardState.shouldRecord(newPage: 25)
+        #expect(!r5)
+        let r6 = guardState.shouldRecord(newPage: 26)
+        #expect(r6)
 
         // User changes to another page before suppressed page arrives: clears suppression cleanly.
         guardState.suppress(targetPage: 42, currentPage: 1)
-        #expect(guardState.shouldRecord(newPage: 50))
+        let r7 = guardState.shouldRecord(newPage: 50)
+        #expect(r7)
         #expect(guardState.suppressedPage == nil)
     }
 }
