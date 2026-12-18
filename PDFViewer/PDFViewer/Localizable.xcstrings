@@ -74,7 +74,6 @@
     "無效的 CBZ 檔案或檔案已損壞" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Invalid CBZ archive or file is corrupted." } }, "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "無效的 CBZ 檔案或檔案已損壞" } }, "ko" : { "stringUnit" : { "state" : "translated", "value" : "잘못된 CBZ 파일이거나 파일이 손상되었습니다." } }, "ja" : { "stringUnit" : { "state" : "translated", "value" : "無効なCBZファイル、またはファイルが破損しています。" } }, "th" : { "stringUnit" : { "state" : "translated", "value" : "ไฟล์ CBZ ไม่ถูกต้องหรือเสียหาย" } } } },
     "致謝與授權" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Acknowledgements" } }, "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "致謝與授權" } } } },
     "本應用程式使用以下第三方開源軟體。" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "This application uses the following third-party open-source software." } }, "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "本應用程式使用以下第三方開源軟體。" } } } },
-    "將於支援 CBR 時補上授權條款" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "License terms will be added when CBR support is introduced." } }, "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "將於支援 CBR 時補上授權條款" } } } },
     "%lld" : { }, "/" : { }, "•" : { }
   },
   "version" : "1.1"

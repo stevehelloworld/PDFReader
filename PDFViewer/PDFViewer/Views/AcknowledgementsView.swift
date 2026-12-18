@@ -29,13 +29,6 @@ struct AcknowledgementsView: View {
                         bodyText: Self.zipFoundationLicense,
                         monospaced: true
                     )
-
-                    licenseCard(
-                        title: "UnRAR / UnrarKit",
-                        subtitle: nil,
-                        bodyText: String(localized: "將於支援 CBR 時補上授權條款"),
-                        monospaced: false
-                    )
                 }
                 .padding(20)
             }
