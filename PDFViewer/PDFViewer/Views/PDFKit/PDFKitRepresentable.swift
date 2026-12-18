@@ -82,6 +82,12 @@ final class PDFViewPageSource {
     }
 }
 
+#if os(macOS)
+typealias ReaderPlatformColor = NSColor
+#else
+typealias ReaderPlatformColor = UIColor
+#endif
+
 // MARK: - Shared configuration applied to PDFView
 
 enum PDFViewConfigurator {
@@ -186,27 +192,44 @@ enum PDFViewConfigurator {
         #endif
     }
 
-    static func applyAppearance(to pdfView: PDFView, appearance: ReadingAppearance) {
+    static func backgroundColor(for appearance: ReadingAppearance) -> ReaderPlatformColor {
         #if os(macOS)
-        let darkBG = NSColor(calibratedWhite: 0.12, alpha: 1)
-        let sepiaBG = NSColor(calibratedRed: 0.96, green: 0.93, blue: 0.85, alpha: 1)
-        let lightBG = NSColor.controlBackgroundColor
-        #else
-        let darkBG = UIColor(white: 0.12, alpha: 1)
-        let sepiaBG = UIColor(red: 0.96, green: 0.93, blue: 0.85, alpha: 1)
-        let lightBG = UIColor.systemBackground
-        #endif
-
         switch appearance {
         case .automatic:
-            pdfView.backgroundColor = lightBG
+            return .controlBackgroundColor
         case .light:
-            pdfView.backgroundColor = lightBG
+            // Explicit non-dynamic white so Light mode stays light under system Dark Mode.
+            return NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
         case .sepia:
-            pdfView.backgroundColor = sepiaBG
-        case .night, .inverted:
-            pdfView.backgroundColor = darkBG
+            return NSColor(srgbRed: 0.96, green: 0.93, blue: 0.85, alpha: 1)
+        case .night:
+            return NSColor(srgbRed: 0.12, green: 0.12, blue: 0.12, alpha: 1)
+        case .inverted:
+            // AppearanceFilterOverlay applies Color.white.blendMode(.difference) (1 - c) over
+            // the reader surface, turning 0.88 into 0.12 dark gray instead of blinding bright gray.
+            return NSColor(srgbRed: 0.88, green: 0.88, blue: 0.88, alpha: 1)
         }
+        #else
+        switch appearance {
+        case .automatic:
+            return .systemBackground
+        case .light:
+            // Explicit non-dynamic white so Light mode stays light under system Dark Mode.
+            return UIColor(red: 1, green: 1, blue: 1, alpha: 1)
+        case .sepia:
+            return UIColor(red: 0.96, green: 0.93, blue: 0.85, alpha: 1)
+        case .night:
+            return UIColor(red: 0.12, green: 0.12, blue: 0.12, alpha: 1)
+        case .inverted:
+            // AppearanceFilterOverlay applies Color.white.blendMode(.difference) (1 - c) over
+            // the reader surface, turning 0.88 into 0.12 dark gray instead of blinding bright gray.
+            return UIColor(red: 0.88, green: 0.88, blue: 0.88, alpha: 1)
+        }
+        #endif
+    }
+
+    static func applyAppearance(to pdfView: PDFView, appearance: ReadingAppearance) {
+        pdfView.backgroundColor = backgroundColor(for: appearance)
     }
 }
 
@@ -428,8 +451,10 @@ struct macOS_PDFKitView: NSViewRepresentable {
 
         // Search selection
         if let selection = pendingSelection {
-            nsView.currentSelection = selection
-            nsView.go(to: selection)
+            if PDFSearchMatcher.pageNumber(for: selection, in: document) != nil {
+                nsView.currentSelection = selection
+                nsView.go(to: selection)
+            }
             DispatchQueue.main.async {
                 onSelectionConsumed()
             }
@@ -738,8 +763,10 @@ struct iOS_PDFKitView: UIViewRepresentable {
         }
 
         if let selection = pendingSelection {
-            uiView.currentSelection = selection
-            uiView.go(to: selection)
+            if PDFSearchMatcher.pageNumber(for: selection, in: document) != nil {
+                uiView.currentSelection = selection
+                uiView.go(to: selection)
+            }
             DispatchQueue.main.async {
                 onSelectionConsumed()
             }

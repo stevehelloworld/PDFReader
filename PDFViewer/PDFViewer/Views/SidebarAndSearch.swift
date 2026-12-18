@@ -114,6 +114,7 @@ struct ThumbnailCell: View {
         .task(id: TaskKey(documentID: ObjectIdentifier(document), pageIndex: pageIndex)) {
             image = nil
             let idx = pageIndex
+            let targetSize = CGSize(width: 160, height: 220)
             if let comicDocument = document as? ComicArchiveDocument {
                 let cache = PDFHistoryManager.shared
                 let cacheKey = cache.pageThumbnailCacheKey(for: comicDocument.archiveURL, pageIndex: idx)
@@ -122,15 +123,26 @@ struct ThumbnailCell: View {
                     return
                 }
 
-                let page = comicDocument.page(at: idx)
-                let generated = await Task.detached(priority: .utility) { () -> PlatformImage? in
-                    autoreleasepool { () -> PlatformImage? in
-                        page?.thumbnail(of: CGSize(width: 160, height: 220), for: .mediaBox)
+                let generated: PlatformImage?
+                if let comicPage = comicDocument.page(at: idx) as? ComicImagePage {
+                    let reader = comicDocument.reader
+                    let entryPath = comicPage.entryPath
+                    let pageBounds = comicPage.bounds(for: .mediaBox)
+                    generated = await ThumbnailRenderLimiter.shared.run {
+                        ComicImagePage.renderThumbnail(
+                            reader: reader,
+                            entryPath: entryPath,
+                            pageBounds: pageBounds,
+                            targetSize: targetSize
+                        )
                     }
-                }.value
+                } else {
+                    generated = comicDocument.page(at: idx)?.thumbnail(of: targetSize, for: .mediaBox)
+                }
+
+                guard !Task.isCancelled else { return }
                 if let generated {
                     cache.storePageThumbnail(generated, for: cacheKey)
-                    guard !Task.isCancelled else { return }
                     image = generated
                 }
             } else if let sourceURL = document.documentURL {
@@ -141,20 +153,21 @@ struct ThumbnailCell: View {
                     return
                 }
 
-                let generated = await Task.detached(priority: .utility) { () -> PlatformImage? in
-                    autoreleasepool { () -> PlatformImage? in
-                        guard let isolatedDocument = PDFDocument(url: sourceURL),
-                              let page = isolatedDocument.page(at: idx) else { return nil }
-                        return page.thumbnail(of: CGSize(width: 160, height: 220), for: .mediaBox)
-                    }
-                }.value
+                let generated = await ThumbnailRenderLimiter.shared.run { () -> PlatformImage? in
+                    guard !Task.isCancelled,
+                          let isolatedDocument = PDFDocument(url: sourceURL),
+                          let page = isolatedDocument.page(at: idx)
+                    else { return nil }
+                    return page.thumbnail(of: targetSize, for: .mediaBox)
+                }
+                guard !Task.isCancelled else { return }
                 if let generated {
                     cache.storePageThumbnail(generated, for: cacheKey)
-                    guard !Task.isCancelled else { return }
                     image = generated
                 }
             } else if let page = document.page(at: idx) {
-                let generated = page.thumbnail(of: CGSize(width: 160, height: 220), for: .mediaBox)
+                let generated = page.thumbnail(of: targetSize, for: .mediaBox)
+                guard !Task.isCancelled else { return }
                 image = generated
             }
         }
@@ -227,6 +240,56 @@ struct OutlineEntry: Identifiable {
 }
 
 // MARK: - Search
+
+enum PDFSearchMatcher {
+    static func matchRanges(
+        of query: String,
+        in text: String,
+        options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+    ) -> [NSRange] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let nsText = text as NSString
+        return collectRanges(inLength: nsText.length) { remainingRange in
+            nsText.range(of: trimmed, options: options, range: remainingRange)
+        }
+    }
+
+    /// Collects match ranges while guarding against zero-length or non-advancing matches
+    /// (for example combining marks or degenerate queries) so the loop can never hang.
+    static func collectRanges(inLength length: Int, nextMatch: (NSRange) -> NSRange) -> [NSRange] {
+        guard length > 0 else { return [] }
+        var matches: [NSRange] = []
+        var cursor = 0
+
+        while cursor < length {
+            let remainingRange = NSRange(location: cursor, length: length - cursor)
+            let match = nextMatch(remainingRange)
+            guard match.location != NSNotFound else { break }
+
+            let nextCursor = NSMaxRange(match)
+            guard match.length > 0,
+                  match.location >= cursor,
+                  nextCursor > cursor,
+                  nextCursor <= length
+            else {
+                break
+            }
+
+            matches.append(match)
+            cursor = nextCursor
+        }
+
+        return matches
+    }
+
+    static func pageNumber(for selection: PDFSelection, in document: PDFDocument) -> Int? {
+        guard let firstPage = selection.pages.first else { return nil }
+        let index = document.index(for: firstPage)
+        guard index != NSNotFound, (0..<document.pageCount).contains(index) else { return nil }
+        return index + 1
+    }
+}
 
 struct SearchPanel: View {
     let document: PDFDocument

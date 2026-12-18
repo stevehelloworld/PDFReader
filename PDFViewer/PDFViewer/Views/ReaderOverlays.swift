@@ -60,6 +60,8 @@ struct AppearanceFilterOverlay: View {
     var body: some View {
         switch appearance {
         case .inverted:
+            // Difference blend with white computes (1 - c) over the reader surface,
+            // inverting PDFViewConfigurator.backgroundColor(for: .inverted) (0.88) to 0.12 dark gray.
             Color.white
                 .blendMode(.difference)
                 .opacity(1)

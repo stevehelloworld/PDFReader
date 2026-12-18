@@ -8,6 +8,91 @@ import UIKit
 import AppKit
 #endif
 
+private struct ThumbnailSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+/// Limits concurrent off-main thumbnail renders and propagates structured task cancellation
+/// so fast scrolling never spawns unbounded background work.
+actor ThumbnailRenderLimiter {
+    static let shared = ThumbnailRenderLimiter(maxConcurrent: 3)
+
+    private let maxConcurrent: Int
+    private var activeCount = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var cancelledWaiters: Set<UUID> = []
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func acquire() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return true
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                enqueueWaiter(id: waiterID, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func enqueueWaiter(id: UUID, continuation: CheckedContinuation<Bool, Never>) {
+        if cancelledWaiters.remove(id) != nil || Task.isCancelled {
+            continuation.resume(returning: false)
+            return
+        }
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            continuation.resume(returning: true)
+            return
+        }
+        waiters.append((id: id, continuation: continuation))
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+        } else {
+            cancelledWaiters.insert(id)
+        }
+    }
+
+    func release() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        activeCount = max(0, activeCount - 1)
+    }
+
+    nonisolated func run<T>(_ operation: @escaping @Sendable () -> T?) async -> T? {
+        guard await acquire() else { return nil }
+        let box = await withTaskGroup(of: ThumbnailSendableBox<T?>.self, returning: ThumbnailSendableBox<T?>.self) { group in
+            group.addTask(priority: .utility) {
+                guard !Task.isCancelled else { return ThumbnailSendableBox(value: nil) }
+                return autoreleasepool {
+                    guard !Task.isCancelled else { return ThumbnailSendableBox(value: nil) }
+                    return ThumbnailSendableBox(value: operation())
+                }
+            }
+            let first = await group.next() ?? ThumbnailSendableBox(value: nil)
+            group.cancelAll()
+            return first
+        }
+        await release()
+        return box.value
+    }
+}
+
 @MainActor
 final class PDFHistoryManager: ObservableObject {
     static let shared = PDFHistoryManager()
@@ -22,7 +107,9 @@ final class PDFHistoryManager: ObservableObject {
 
     init() {
         thumbnailCache.countLimit = 40
+        thumbnailCache.totalCostLimit = 16 * 1024 * 1024
         pageThumbnailCache.countLimit = 120
+        pageThumbnailCache.totalCostLimit = 32 * 1024 * 1024
         loadRecentFiles()
     }
 
@@ -116,7 +203,7 @@ final class PDFHistoryManager: ObservableObject {
     }
 
     func storeThumbnail(_ image: PlatformImage, for fileID: String) {
-        thumbnailCache.setObject(image, forKey: fileID as NSString)
+        thumbnailCache.setObject(image, forKey: fileID as NSString, cost: Self.imageByteCost(image))
     }
 
     func cachedPageThumbnail(for key: String) -> PlatformImage? {
@@ -124,7 +211,22 @@ final class PDFHistoryManager: ObservableObject {
     }
 
     func storePageThumbnail(_ image: PlatformImage, for key: String) {
-        pageThumbnailCache.setObject(image, forKey: key as NSString)
+        pageThumbnailCache.setObject(image, forKey: key as NSString, cost: Self.imageByteCost(image))
+    }
+
+    private static func imageByteCost(_ image: PlatformImage) -> Int {
+        #if os(iOS)
+        if let cgImage = image.cgImage {
+            return max(1, cgImage.bytesPerRow * cgImage.height)
+        }
+        return max(1, Int(image.size.width * image.scale * image.size.height * image.scale * 4))
+        #elseif os(macOS)
+        var rect = CGRect(origin: .zero, size: image.size)
+        if let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+            return max(1, cgImage.bytesPerRow * cgImage.height)
+        }
+        return max(1, Int(image.size.width * image.size.height * 4))
+        #endif
     }
 
     func pageThumbnailCacheKey(for url: URL, pageIndex: Int) -> String {
@@ -137,9 +239,11 @@ final class PDFHistoryManager: ObservableObject {
     func generateThumbnail(for file: RecentFile, size: CGSize = CGSize(width: 80, height: 110)) async -> PlatformImage? {
         if let cached = cachedThumbnail(for: file) { return cached }
 
-        let resolved = await Task.detached(priority: .utility) { () -> PlatformImage? in
+        let resolved = await ThumbnailRenderLimiter.shared.run { () -> PlatformImage? in
+            guard !Task.isCancelled else { return nil }
             guard let url = SecurityScopedURLResolver.resolve(file: file) else { return nil }
             defer { SecurityScopedURLResolver.stopAccess(url) }
+            guard !Task.isCancelled else { return nil }
 
             let targetPageIndex = max(0, file.currentPage - 1)
             if ComicFileFormat.isCBZ(url: url) {
@@ -151,8 +255,9 @@ final class PDFHistoryManager: ObservableObject {
             else { return nil }
 
             return page.thumbnail(of: size, for: .mediaBox)
-        }.value
+        }
 
+        guard !Task.isCancelled else { return nil }
         if let resolved {
             storeThumbnail(resolved, for: file.id)
         }

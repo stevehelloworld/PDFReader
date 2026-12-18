@@ -134,28 +134,39 @@ final class ComicArchiveReader: @unchecked Sendable {
         }
     }
 
+    enum ImageCacheKind {
+        case reader
+        case thumbnail
+    }
+
     let archiveURL: URL
     private let lock = NSLock()
     private var archive: Archive?
     private let entriesByPath: [String: Entry]
     private let maxEntryBytes: Int
     private let imageCache = NSCache<NSString, CachedCGImage>()
+    private let thumbnailCache = NSCache<NSString, CachedCGImage>()
 
     init(
         archiveURL: URL,
         archive: Archive,
         entriesByPath: [String: Entry],
-        maxEntryBytes: Int = ComicArchiveLimits.maxEntryUncompressedBytes
+        maxEntryBytes: Int = ComicArchiveLimits.maxEntryUncompressedBytes,
+        readerCacheCountLimit: Int = 40,
+        thumbnailCacheCountLimit: Int = 120
     ) {
         self.archiveURL = archiveURL
         self.archive = archive
         self.entriesByPath = entriesByPath
         self.maxEntryBytes = maxEntryBytes
-        imageCache.countLimit = 40
+        imageCache.countLimit = max(1, readerCacheCountLimit)
+        thumbnailCache.countLimit = max(1, thumbnailCacheCountLimit)
         #if os(iOS)
         imageCache.totalCostLimit = 128 * 1024 * 1024
+        thumbnailCache.totalCostLimit = 24 * 1024 * 1024
         #else
         imageCache.totalCostLimit = 256 * 1024 * 1024
+        thumbnailCache.totalCostLimit = 48 * 1024 * 1024
         #endif
     }
 
@@ -182,10 +193,15 @@ final class ComicArchiveReader: @unchecked Sendable {
         )
     }
 
-    func decodedImage(for entryPath: String, maxPixelSize: Int) -> CGImage? {
-        let clampedPixels = max(1, maxPixelSize)
+    func decodedImage(
+        for entryPath: String,
+        maxPixelSize: Int,
+        cacheKind: ImageCacheKind = .reader
+    ) -> CGImage? {
+        let clampedPixels = min(max(1, maxPixelSize), ComicImagePage.maxPixelEdge)
+        let cache = cacheKind == .thumbnail ? thumbnailCache : imageCache
         let cacheKey = "\(entryPath)#\(clampedPixels)" as NSString
-        if let cached = imageCache.object(forKey: cacheKey) {
+        if let cached = cache.object(forKey: cacheKey) {
             return cached.image
         }
 
@@ -196,8 +212,19 @@ final class ComicArchiveReader: @unchecked Sendable {
         }
 
         let cost = max(1, cgImage.bytesPerRow * cgImage.height)
-        imageCache.setObject(CachedCGImage(cgImage), forKey: cacheKey, cost: cost)
+        cache.setObject(CachedCGImage(cgImage), forKey: cacheKey, cost: cost)
         return cgImage
+    }
+
+    func cachedImage(
+        for entryPath: String,
+        maxPixelSize: Int,
+        cacheKind: ImageCacheKind
+    ) -> CGImage? {
+        let clampedPixels = min(max(1, maxPixelSize), ComicImagePage.maxPixelEdge)
+        let cache = cacheKind == .thumbnail ? thumbnailCache : imageCache
+        let cacheKey = "\(entryPath)#\(clampedPixels)" as NSString
+        return cache.object(forKey: cacheKey)?.image
     }
 
     static func downsampleImage(from data: Data, maxPixelSize: Int) -> CGImage? {
@@ -208,13 +235,50 @@ final class ComicArchiveReader: @unchecked Sendable {
             return nil
         }
 
+        let clampedPixels = min(max(1, maxPixelSize), ComicImagePage.maxPixelEdge)
         let thumbnailOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize)
+            kCGImageSourceThumbnailMaxPixelSize: clampedPixels
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+    }
+
+    /// Flattens images with alpha onto an opaque white background so transparent PNG thumbnails
+    /// remain legible on dark surfaces and don't show black/transparent backgrounds.
+    static func compositedOnWhiteBackground(_ cgImage: CGImage) -> CGImage {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return cgImage }
+
+        switch cgImage.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return cgImage
+        default:
+            break
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return cgImage
+        }
+
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(rect)
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: rect)
+        return context.makeImage() ?? cgImage
     }
 }
 
@@ -227,8 +291,10 @@ final class ComicImagePage: PDFPage {
     private let pageBounds: CGRect
     private let reader: ComicArchiveReader?
 
+    static let maxPixelEdge: Int = 8192
+
     private static let pixelBuckets: [Int] = [
-        256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192
+        256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, maxPixelEdge
     ]
 
     init(archiveURL: URL, entryPath: String, pixelSize: CGSize, reader: ComicArchiveReader? = nil) {
@@ -248,13 +314,19 @@ final class ComicImagePage: PDFPage {
     }
 
     static func targetPixelBucket(requestedMaxEdge: CGFloat, sourceMaxEdge: CGFloat) -> Int {
-        let nativeMax = max(1, Int(ceil(sourceMaxEdge.isFinite && sourceMaxEdge > 0 ? sourceMaxEdge : 4096)))
+        let maxEdgeLimit = CGFloat(maxPixelEdge)
+        let clampedSource: CGFloat = (sourceMaxEdge.isFinite && sourceMaxEdge > 0)
+            ? min(sourceMaxEdge, maxEdgeLimit)
+            : 4096
+        let nativeMax = min(max(1, Int(ceil(clampedSource))), maxPixelEdge)
+
         guard requestedMaxEdge.isFinite, requestedMaxEdge > 0 else {
             return min(nativeMax, 4096)
         }
-        let target = Int(ceil(requestedMaxEdge))
-        let bucketed = pixelBuckets.first(where: { $0 >= target }) ?? target
-        return min(bucketed, nativeMax)
+        let clampedRequested = min(requestedMaxEdge, maxEdgeLimit)
+        let target = min(max(1, Int(ceil(clampedRequested))), maxPixelEdge)
+        let bucketed = pixelBuckets.first(where: { $0 >= target }) ?? maxPixelEdge
+        return min(bucketed, nativeMax, maxPixelEdge)
     }
 
     override func draw(with box: PDFDisplayBox, to context: CGContext) {
@@ -270,7 +342,7 @@ final class ComicImagePage: PDFPage {
         let sourceMaxEdge = max(rect.width, rect.height)
         let maxPixelSize = Self.targetPixelBucket(requestedMaxEdge: requestedEdge, sourceMaxEdge: sourceMaxEdge)
 
-        guard let cgImage = loadCGImage(maxPixelSize: maxPixelSize) else {
+        guard let cgImage = loadCGImage(maxPixelSize: maxPixelSize, cacheKind: .reader) else {
             return
         }
 
@@ -278,6 +350,30 @@ final class ComicImagePage: PDFPage {
         // PDF user space places the origin at bottom-left with +Y pointing upward,
         // matching CGContext.draw(_:in:). PageCurlRenderer also flips into PDF space before draw(with:to:).
         context.draw(cgImage, in: rect)
+    }
+
+    static func renderThumbnail(
+        reader: ComicArchiveReader,
+        entryPath: String,
+        pageBounds: CGRect,
+        targetSize: CGSize
+    ) -> PlatformImage? {
+        let drawSize = aspectFitSize(source: pageBounds.size, within: targetSize)
+        let requestedPixels = max(drawSize.width, drawSize.height) * 2.0
+        let maxPixelSize = targetPixelBucket(
+            requestedMaxEdge: requestedPixels,
+            sourceMaxEdge: max(pageBounds.width, pageBounds.height)
+        )
+        guard let decoded = reader.decodedImage(for: entryPath, maxPixelSize: maxPixelSize, cacheKind: .thumbnail) else {
+            return nil
+        }
+        let cgImage = ComicArchiveReader.compositedOnWhiteBackground(decoded)
+        #if os(iOS)
+        let scale = max(1.0, CGFloat(cgImage.width) / max(drawSize.width, 1.0))
+        return UIImage(cgImage: cgImage, scale: scale, orientation: .up)
+        #elseif os(macOS)
+        return NSImage(cgImage: cgImage, size: drawSize)
+        #endif
     }
 
     #if os(iOS)
@@ -288,9 +384,10 @@ final class ComicImagePage: PDFPage {
             requestedMaxEdge: requestedPixels,
             sourceMaxEdge: max(pageBounds.width, pageBounds.height)
         )
-        guard let cgImage = loadCGImage(maxPixelSize: maxPixelSize) else {
+        guard let decoded = loadCGImage(maxPixelSize: maxPixelSize, cacheKind: .thumbnail) else {
             return UIImage()
         }
+        let cgImage = ComicArchiveReader.compositedOnWhiteBackground(decoded)
         let scale = max(1.0, CGFloat(cgImage.width) / max(drawSize.width, 1.0))
         return UIImage(cgImage: cgImage, scale: scale, orientation: .up)
     }
@@ -302,15 +399,19 @@ final class ComicImagePage: PDFPage {
             requestedMaxEdge: requestedPixels,
             sourceMaxEdge: max(pageBounds.width, pageBounds.height)
         )
-        guard let cgImage = loadCGImage(maxPixelSize: maxPixelSize) else {
+        guard let decoded = loadCGImage(maxPixelSize: maxPixelSize, cacheKind: .thumbnail) else {
             return NSImage(size: drawSize)
         }
+        let cgImage = ComicArchiveReader.compositedOnWhiteBackground(decoded)
         return NSImage(cgImage: cgImage, size: drawSize)
     }
     #endif
 
     private func aspectFitSize(within target: CGSize, for box: PDFDisplayBox) -> CGSize {
-        let source = bounds(for: box).size
+        Self.aspectFitSize(source: bounds(for: box).size, within: target)
+    }
+
+    private static func aspectFitSize(source: CGSize, within target: CGSize) -> CGSize {
         guard source.width > 0, source.height > 0, target.width > 0, target.height > 0 else {
             return CGSize(width: max(1, target.width), height: max(1, target.height))
         }
@@ -318,9 +419,12 @@ final class ComicImagePage: PDFPage {
         return CGSize(width: max(1, (source.width * ratio).rounded()), height: max(1, (source.height * ratio).rounded()))
     }
 
-    private func loadCGImage(maxPixelSize: Int) -> CGImage? {
+    private func loadCGImage(
+        maxPixelSize: Int,
+        cacheKind: ComicArchiveReader.ImageCacheKind = .reader
+    ) -> CGImage? {
         if let reader {
-            return reader.decodedImage(for: entryPath, maxPixelSize: maxPixelSize)
+            return reader.decodedImage(for: entryPath, maxPixelSize: maxPixelSize, cacheKind: cacheKind)
         }
         guard let archive = try? Archive(url: archiveURL, accessMode: .read) else {
             return nil
@@ -669,16 +773,21 @@ final class ComicArchiveDocument: PDFDocument {
             if candidateIndices.count >= 5 { break }
         }
 
-        let maxPixelSize = max(1, Int(ceil(max(size.width, size.height) * 2.0)))
+        let requestedPixels = max(size.width, size.height) * 2.0
+        let maxPixelSize = ComicImagePage.targetPixelBucket(
+            requestedMaxEdge: requestedPixels,
+            sourceMaxEdge: CGFloat(ComicImagePage.maxPixelEdge)
+        )
 
         for idx in candidateIndices {
             guard let entry = entriesByPath[sortedPaths[idx]] else { continue }
             guard let data = try? extractEntryData(entry: entry, in: archive) else {
                 continue
             }
-            guard let cgImage = ComicArchiveReader.downsampleImage(from: data, maxPixelSize: maxPixelSize) else {
+            guard let decoded = ComicArchiveReader.downsampleImage(from: data, maxPixelSize: maxPixelSize) else {
                 continue
             }
+            let cgImage = ComicArchiveReader.compositedOnWhiteBackground(decoded)
             #if os(iOS)
             let scale = max(1.0, CGFloat(cgImage.width) / max(size.width, 1.0))
             return UIImage(cgImage: cgImage, scale: scale, orientation: .up)

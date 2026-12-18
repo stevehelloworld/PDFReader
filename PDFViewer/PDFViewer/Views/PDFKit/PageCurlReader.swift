@@ -543,16 +543,13 @@ struct PageCurlReaderView: UIViewControllerRepresentable {
     var onDoubleTap: (() -> Void)?
 
     static func background(for appearance: ReadingAppearance) -> UIColor {
-        switch appearance {
-        case .automatic, .light: return .systemBackground
-        case .sepia: return UIColor(red: 0.96, green: 0.93, blue: 0.85, alpha: 1)
-        case .night, .inverted: return UIColor(white: 0.12, alpha: 1)
-        }
+        PDFViewConfigurator.backgroundColor(for: appearance)
     }
 
     func makeUIViewController(context: Context) -> PageCurlBookViewController {
         let page = currentPage
         let book = PageCurlBookViewController(document: document, mode: readingMode, page: page)
+        book.leafBackground = Self.background(for: appearance)
         pageSource.remember(pageNumber: min(max(page, 1), max(document.pageCount, 1)), in: document)
         return book
     }
@@ -578,12 +575,24 @@ struct PageCurlReaderView: UIViewControllerRepresentable {
             book.reset(document: document, mode: readingMode, page: currentPage)
         }
         if let selection = pendingSelection {
-            if let first = selection.pages.first {
-                let target = document.index(for: first) + 1
+            // PageCurl renders static page bitmaps inside UIPageViewController rather than a live
+            // PDFView, so native PDFSelection highlighting is unavailable in page-curl mode.
+            // Navigate reliably to the matched page and clear the pending selection.
+            if let target = PDFSearchMatcher.pageNumber(for: selection, in: document) {
                 book.show(page: target)
                 pageSource.remember(pageNumber: target, in: document)
+                DispatchQueue.main.async {
+                    if page.wrappedValue != target { page.wrappedValue = target }
+                    if field.wrappedValue != "\(target)" { field.wrappedValue = "\(target)" }
+                    onSelectionConsumed()
+                }
+            } else {
+                if (1...max(document.pageCount, 1)).contains(currentPage) {
+                    book.show(page: currentPage)
+                    pageSource.remember(pageNumber: currentPage, in: document)
+                }
+                DispatchQueue.main.async { onSelectionConsumed() }
             }
-            DispatchQueue.main.async { onSelectionConsumed() }
         } else if (1...max(document.pageCount, 1)).contains(currentPage) {
             book.show(page: currentPage)
             pageSource.remember(pageNumber: currentPage, in: document)

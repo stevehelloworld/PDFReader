@@ -8,7 +8,13 @@
 import Testing
 import Foundation
 import CoreGraphics
+import CoreText
 import PDFKit
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import PDFViewer
 
 struct PDFViewerTests {
@@ -397,5 +403,211 @@ struct SecurityScopedURLResolverTests {
         #expect(spy.stopCalls.count == 4)
         #expect(tracker.activeRefCount(for: urlA) == 0)
         #expect(tracker.activeRefCount(for: urlB) == 0)
+    }
+}
+
+// MARK: - Batch 4 Regression Tests (#9, #10, #11)
+
+private final class ConcurrencyCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = 0
+    private(set) var maxObserved = 0
+
+    func enter() -> Int {
+        lock.lock()
+        current += 1
+        if current > maxObserved {
+            maxObserved = current
+        }
+        let snapshot = current
+        lock.unlock()
+        return snapshot
+    }
+
+    func leave() {
+        lock.lock()
+        current -= 1
+        lock.unlock()
+    }
+}
+
+struct Batch4FixesTests {
+    #if os(macOS)
+    private func srgbComponents(
+        of color: NSColor,
+        darkMode: Bool
+    ) throws -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+        let appearanceName: NSAppearance.Name = darkMode ? .darkAqua : .aqua
+        let appearance = try #require(NSAppearance(named: appearanceName))
+        var resolved: NSColor?
+        appearance.performAsCurrentDrawingAppearance {
+            resolved = color.usingColorSpace(.sRGB)
+        }
+        let srgb = try #require(resolved)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (r, g, b, a)
+    }
+    #elseif os(iOS)
+    private func srgbComponents(
+        of color: UIColor,
+        darkMode: Bool
+    ) throws -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+        let traits = UITraitCollection(userInterfaceStyle: darkMode ? .dark : .light)
+        let resolved = color.resolvedColor(with: traits)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        #expect(resolved.getRed(&r, green: &g, blue: &b, alpha: &a))
+        return (r, g, b, a)
+    }
+    #endif
+
+    private func makePDFDocument(pageTexts: [String]) throws -> PDFDocument {
+        let data = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 300, height: 400)
+        let consumer = try #require(CGDataConsumer(data: data as CFMutableData))
+        let context = try #require(CGContext(consumer: consumer, mediaBox: &mediaBox, nil))
+
+        for text in pageTexts {
+            context.beginPDFPage(nil)
+            let attr = CFAttributedStringCreate(
+                nil,
+                text as CFString,
+                [kCTFontAttributeName: CTFontCreateWithName("Helvetica" as CFString, 18, nil)] as CFDictionary
+            )
+            if let attr {
+                let line = CTLineCreateWithAttributedString(attr)
+                context.textPosition = CGPoint(x: 24, y: 340)
+                CTLineDraw(line, context)
+            }
+            context.endPDFPage()
+        }
+        context.closePDF()
+
+        return try #require(PDFDocument(data: data as Data))
+    }
+
+    // #9: Light mode stays bright under OS Dark Mode, and inverted mode yields dark after inversion.
+    @Test func readerBackgroundColorsHandleLightNightAndInvertedModes() throws {
+        let lightInLightMode = try srgbComponents(of: PDFViewConfigurator.backgroundColor(for: .light), darkMode: false)
+        let lightInDarkMode = try srgbComponents(of: PDFViewConfigurator.backgroundColor(for: .light), darkMode: true)
+        #expect(lightInLightMode.r > 0.95 && lightInLightMode.g > 0.95 && lightInLightMode.b > 0.95)
+        #expect(lightInDarkMode.r > 0.95 && lightInDarkMode.g > 0.95 && lightInDarkMode.b > 0.95)
+        #expect(lightInDarkMode.a > 0.99)
+
+        let nightInLightMode = try srgbComponents(of: PDFViewConfigurator.backgroundColor(for: .night), darkMode: false)
+        let nightInDarkMode = try srgbComponents(of: PDFViewConfigurator.backgroundColor(for: .night), darkMode: true)
+        #expect(nightInLightMode.r < 0.2 && nightInLightMode.g < 0.2 && nightInLightMode.b < 0.2)
+        #expect(nightInDarkMode.r < 0.2 && nightInDarkMode.g < 0.2 && nightInDarkMode.b < 0.2)
+
+        // AppearanceFilterOverlay applies white difference blend (1 - c); pre-inversion ~0.88 yields ~0.12 dark.
+        let invertedPreBlend = try srgbComponents(of: PDFViewConfigurator.backgroundColor(for: .inverted), darkMode: false)
+        #expect(invertedPreBlend.r > 0.8 && invertedPreBlend.g > 0.8 && invertedPreBlend.b > 0.8)
+        let invertedOnScreenR = 1.0 - invertedPreBlend.r
+        let invertedOnScreenG = 1.0 - invertedPreBlend.g
+        let invertedOnScreenB = 1.0 - invertedPreBlend.b
+        #expect(invertedOnScreenR < 0.2 && invertedOnScreenG < 0.2 && invertedOnScreenB < 0.2)
+
+        #if os(iOS)
+        for mode in ReadingAppearance.allCases {
+            #expect(PageCurlReaderView.background(for: mode) == PDFViewConfigurator.backgroundColor(for: mode))
+        }
+        #endif
+    }
+
+    // #10: Bounded concurrency and cancellation for thumbnail rendering.
+    @Test func thumbnailRenderLimiterBoundsConcurrencyAndCancelsWaiters() async {
+        let boundedLimiter = ThumbnailRenderLimiter(maxConcurrent: 2)
+        let counter = ConcurrencyCounter()
+
+        let results = await withTaskGroup(of: Int?.self) { group in
+            for idx in 0..<6 {
+                group.addTask {
+                    await boundedLimiter.run {
+                        _ = counter.enter()
+                        Thread.sleep(forTimeInterval: 0.03)
+                        counter.leave()
+                        return idx
+                    }
+                }
+            }
+            var collected: [Int] = []
+            for await item in group {
+                if let item {
+                    collected.append(item)
+                }
+            }
+            return collected
+        }
+
+        #expect(results.count == 6)
+        #expect(counter.maxObserved >= 1 && counter.maxObserved <= 2)
+
+        // Cancelled waiting task returns nil without running its render closure.
+        let singleLimiter = ThumbnailRenderLimiter(maxConcurrent: 1)
+        let acquired = await singleLimiter.acquire()
+        #expect(acquired)
+
+        let cancelledCounter = ConcurrencyCounter()
+        let waiterTask = Task {
+            await singleLimiter.run {
+                _ = cancelledCounter.enter()
+                cancelledCounter.leave()
+                return 99
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        waiterTask.cancel()
+        let cancelledValue = await waiterTask.value
+        await singleLimiter.release()
+
+        #expect(cancelledValue == nil)
+        #expect(cancelledCounter.maxObserved == 0)
+    }
+
+    // #11: Zero-length / non-advancing match guard and safe selection page lookup.
+    @Test func searchMatcherGuardsZeroLengthAndNonAdvancingMatches() throws {
+        let normal = PDFSearchMatcher.matchRanges(of: "cat", in: "Cat and catalog")
+        #expect(normal == [NSRange(location: 0, length: 3), NSRange(location: 8, length: 3)])
+
+        #expect(PDFSearchMatcher.matchRanges(of: "   \n\t ", in: "hello").isEmpty)
+
+        // Combining mark against precomposed / decomposed text must terminate cleanly.
+        _ = PDFSearchMatcher.matchRanges(of: "\u{0301}", in: "e\u{0301}clair")
+
+        var zeroCalls = 0
+        let zeroLengthMatches = PDFSearchMatcher.collectRanges(inLength: 10) { remaining in
+            zeroCalls += 1
+            return NSRange(location: remaining.location, length: 0)
+        }
+        #expect(zeroLengthMatches.isEmpty)
+        #expect(zeroCalls == 1)
+
+        var backwardsCalls = 0
+        let backwardsMatches = PDFSearchMatcher.collectRanges(inLength: 10) { remaining in
+            backwardsCalls += 1
+            if backwardsCalls == 1 {
+                return NSRange(location: 2, length: 2)
+            }
+            return NSRange(location: 1, length: 2) // behind remaining.location (4)
+        }
+        #expect(backwardsMatches == [NSRange(location: 2, length: 2)])
+        #expect(backwardsCalls == 2)
+
+        let docA = try makePDFDocument(pageTexts: ["Alpha page", "Beta target page"])
+        let docB = try makePDFDocument(pageTexts: ["Other document"])
+        let page2 = try #require(docA.page(at: 1))
+        let page2Text = try #require(page2.string as NSString?)
+        let range = page2Text.range(of: "target")
+        #expect(range.location != NSNotFound)
+        let selection = try #require(page2.selection(for: range))
+
+        #expect(PDFSearchMatcher.pageNumber(for: selection, in: docA) == 2)
+        #expect(PDFSearchMatcher.pageNumber(for: selection, in: docB) == nil)
     }
 }

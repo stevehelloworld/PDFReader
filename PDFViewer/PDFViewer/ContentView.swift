@@ -137,6 +137,11 @@ struct ContentView: View {
         .onChange(of: isContinuous) { _, _ in scheduleSaveProgress() }
         .onChange(of: appearance) { _, _ in scheduleSaveProgress() }
         .onChange(of: currentZoom) { _, _ in scheduleSaveProgress() }
+        .onChange(of: showSearch) { _, isShown in
+            if !isShown {
+                cancelSearch()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 saveTask?.cancel()
@@ -163,7 +168,15 @@ struct ContentView: View {
             previousPage: goToPreviousPage,
             nextPage: goToNextPage,
             toggleSidebar: { withAnimation { showSidebar.toggle() } },
-            toggleSearch: { withAnimation { showSearch.toggle() } },
+            toggleSearch: {
+                withAnimation {
+                    if showSearch {
+                        closeSearch()
+                    } else {
+                        showSearch = true
+                    }
+                }
+            },
             toggleContinuous: { isContinuous.toggle() },
             zoomIn: zoomIn,
             zoomOut: zoomOut,
@@ -223,6 +236,7 @@ struct ContentView: View {
         }
         .onChange(of: document != nil) { _, hasDoc in
             if !hasDoc {
+                closeSearch()
                 showSidebar = false
                 columnVisibility = .detailOnly
             }
@@ -330,6 +344,9 @@ struct ContentView: View {
             }
         }
         .onChange(of: document != nil) { _, hasDocument in
+            if !hasDocument {
+                closeSearch()
+            }
             preferredCompactColumn = hasDocument ? .detail : .sidebar
         }
         .onChange(of: isToolbarHidden) { _, hidden in
@@ -374,7 +391,7 @@ struct ContentView: View {
                 let leading = max(0, fold.maxX - origin.x) + Self.foldPanelMargin
                 Group {
                     if showSearch {
-                        foldPanelChrome(title: String(localized: "搜尋"), close: { showSearch = false }) {
+                        foldPanelChrome(title: String(localized: "搜尋"), close: { closeSearch() }) {
                             searchSheet(document: document)
                         }
                     } else {
@@ -436,7 +453,7 @@ struct ContentView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(String(localized: "完成")) { showSearch = false }
+                        Button(String(localized: "完成")) { closeSearch() }
                     }
                 }
         }
@@ -943,7 +960,7 @@ struct ContentView: View {
             return .handled
         }
         .onKeyPress(.escape) {
-            if showSearch { showSearch = false; return .handled }
+            if showSearch { closeSearch(); return .handled }
             if showSidebar { showSidebar = false; return .handled }
             return .ignored
         }
@@ -1065,9 +1082,11 @@ struct ContentView: View {
             searchProgress: searchProgress,
             searchPageCount: searchPageCount,
             onSelect: { selection in
-                pendingSelection = selection
-                if let page = selection.pages.first {
-                    goToPage(document.index(for: page) + 1)
+                if let pageNumber = PDFSearchMatcher.pageNumber(for: selection, in: document) {
+                    pendingSelection = selection
+                    goToPage(pageNumber)
+                } else {
+                    pendingSelection = nil
                 }
             },
             onQueryChanged: searchQueryDidChange,
@@ -1342,6 +1361,7 @@ struct ContentView: View {
 
         searchResults = []
         selectedResultIndex = 0
+        pendingSelection = nil
         searchProgress = 0
         searchPageCount = document.pageCount
         isSearching = true
@@ -1359,17 +1379,13 @@ struct ContentView: View {
                 else { return }
 
                 if let page = document.page(at: pageIndex), let pageString = page.string {
-                    let pageText = pageString as NSString
-                    var cursor = 0
-
-                    while cursor < pageText.length {
-                        let remainingRange = NSRange(location: cursor, length: pageText.length - cursor)
-                        let match = pageText.range(of: q, options: options, range: remainingRange)
-                        guard match.location != NSNotFound else { break }
-                        if let selection = page.selection(for: match) {
+                    let matchRanges = PDFSearchMatcher.matchRanges(of: q, in: pageString, options: options)
+                    for match in matchRanges {
+                        if let selection = page.selection(for: match),
+                           let firstPage = selection.pages.first,
+                           (!(selection.string ?? "").isEmpty || !selection.bounds(for: firstPage).isEmpty) {
                             selections.append(selection)
                         }
-                        cursor = NSMaxRange(match)
                     }
                 }
 
@@ -1386,11 +1402,10 @@ struct ContentView: View {
             searchResults = selections
             selectedResultIndex = 0
             isSearching = false
-            if let first = selections.first {
+            if let first = selections.first,
+               let pageNumber = PDFSearchMatcher.pageNumber(for: first, in: document) {
                 pendingSelection = first
-                if let page = first.pages.first {
-                    goToPage(document.index(for: page) + 1)
-                }
+                goToPage(pageNumber)
             }
             searchTask = nil
         }
@@ -1400,6 +1415,12 @@ struct ContentView: View {
         cancelSearch()
         searchResults = []
         selectedResultIndex = 0
+        pendingSelection = nil
+    }
+
+    private func closeSearch() {
+        cancelSearch()
+        showSearch = false
     }
 
     private func cancelSearch() {
@@ -1480,6 +1501,7 @@ struct ContentView: View {
     private func replaceCurrentDocument(with loaded: LoadedPDF, restoring progress: RecentFile?) {
         cancelSearch()
         searchResults = []
+        selectedResultIndex = 0
         pendingSelection = nil
         saveTask?.cancel()
         saveCurrentProgress()

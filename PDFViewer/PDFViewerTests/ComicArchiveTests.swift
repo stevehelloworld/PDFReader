@@ -65,6 +65,82 @@ struct ComicArchiveTests {
         return output as Data
     }
 
+    private func makeTransparentPNGData(
+        width: Int,
+        height: Int,
+        inset: Int,
+        red: CGFloat,
+        green: CGFloat,
+        blue: CGFloat
+    ) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw ComicArchiveError.unreadable
+        }
+
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(red: red, green: green, blue: blue, alpha: 1.0)
+        context.fill(
+            CGRect(
+                x: inset,
+                y: inset,
+                width: max(1, width - inset * 2),
+                height: max(1, height - inset * 2)
+            )
+        )
+
+        guard let cgImage = context.makeImage() else {
+            throw ComicArchiveError.unreadable
+        }
+
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw ComicArchiveError.unreadable
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw ComicArchiveError.unreadable
+        }
+        return output as Data
+    }
+
+    private func rgbaPixels(from cgImage: CGImage) throws -> [UInt8] {
+        let width = cgImage.width
+        let height = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let context = try #require(
+            pixels.withUnsafeMutableBytes { rawBuffer in
+                CGContext(
+                    data: rawBuffer.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                )
+            }
+        )
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return pixels
+    }
+
     private func makeCBZ(
         at archiveURL: URL,
         files: [(path: String, data: Data)],
@@ -792,5 +868,124 @@ struct ComicArchiveTests {
         #expect(ComicFileFormat.isSupportedDocument(url: URL(fileURLWithPath: "/tmp/book.pdf")))
         #expect(ComicFileFormat.isSupportedDocument(url: URL(fileURLWithPath: "/tmp/comic.cbz")))
         #expect(!ComicFileFormat.isSupportedDocument(url: URL(fileURLWithPath: "/tmp/notes.txt")))
+    }
+
+    // MARK: - Batch 4 Regression Tests (#9, #10)
+
+    @Test func transparentPNGCBZThumbnailFillsOpaqueWhiteBackground() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let transparentPNG = try makeTransparentPNGData(
+            width: 64,
+            height: 64,
+            inset: 16,
+            red: 0.85,
+            green: 0.15,
+            blue: 0.15
+        )
+        let cbzURL = dir.appendingPathComponent("transparent.cbz")
+        try makeCBZ(at: cbzURL, files: [("01.png", transparentPNG)])
+
+        let document = try ComicArchiveDocument(comicArchiveURL: cbzURL)
+        let page = try #require(document.page(at: 0) as? ComicImagePage)
+
+        let pageThumb = page.thumbnail(of: CGSize(width: 64, height: 64), for: .mediaBox)
+        let archiveThumb = try #require(
+            ComicArchiveDocument.thumbnail(at: cbzURL, pageIndex: 0, size: CGSize(width: 64, height: 64))
+        )
+
+        #if os(iOS)
+        let pageCG = try #require(pageThumb.cgImage)
+        let archiveCG = try #require(archiveThumb.cgImage)
+        #elseif os(macOS)
+        var pageRect = CGRect(origin: .zero, size: CGSize(width: 64, height: 64))
+        let pageCG = try #require(pageThumb.cgImage(forProposedRect: &pageRect, context: nil, hints: nil))
+        var archiveRect = CGRect(origin: .zero, size: CGSize(width: 64, height: 64))
+        let archiveCG = try #require(archiveThumb.cgImage(forProposedRect: &archiveRect, context: nil, hints: nil))
+        #endif
+
+        for cgImage in [pageCG, archiveCG] {
+            let pixels = try rgbaPixels(from: cgImage)
+            // Top-left transparent corner should be composited onto opaque white.
+            #expect(pixels[0] >= 250)
+            #expect(pixels[1] >= 250)
+            #expect(pixels[2] >= 250)
+            #expect(pixels[3] == 255)
+
+            // Center square should preserve red artwork.
+            let centerOffset = ((cgImage.height / 2) * cgImage.width + (cgImage.width / 2)) * 4
+            #expect(pixels[centerOffset + 3] == 255)
+            #expect(pixels[centerOffset] > pixels[centerOffset + 1])
+            #expect(pixels[centerOffset] > pixels[centerOffset + 2])
+        }
+    }
+
+    @Test func targetPixelBucketCapsAt8192() {
+        #expect(ComicImagePage.targetPixelBucket(requestedMaxEdge: 20_000, sourceMaxEdge: 20_000) == 8192)
+        #expect(
+            ComicImagePage.targetPixelBucket(
+                requestedMaxEdge: .greatestFiniteMagnitude,
+                sourceMaxEdge: .greatestFiniteMagnitude
+            ) == 8192
+        )
+        #expect(ComicImagePage.targetPixelBucket(requestedMaxEdge: 20_000, sourceMaxEdge: 3000) == 3000)
+        #expect(ComicImagePage.targetPixelBucket(requestedMaxEdge: 500, sourceMaxEdge: 20_000) == 512)
+        #expect(ComicImagePage.targetPixelBucket(requestedMaxEdge: .nan, sourceMaxEdge: 20_000) == 4096)
+    }
+
+    @Test func cbzThumbnailCacheIsIsolatedFromReaderImageCache() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let png1 = try makePNGData(width: 64, height: 64, red: 0.9, green: 0.1, blue: 0.1)
+        let png2 = try makePNGData(width: 64, height: 64, red: 0.1, green: 0.9, blue: 0.1)
+        let png3 = try makePNGData(width: 64, height: 64, red: 0.1, green: 0.1, blue: 0.9)
+        let png4 = try makePNGData(width: 64, height: 64, red: 0.9, green: 0.9, blue: 0.1)
+        let png5 = try makePNGData(width: 64, height: 64, red: 0.9, green: 0.1, blue: 0.9)
+
+        let cbzURL = dir.appendingPathComponent("cache-isolation.cbz")
+        let files: [(path: String, data: Data)] = [
+            ("01.png", png1),
+            ("02.png", png2),
+            ("03.png", png3),
+            ("04.png", png4),
+            ("05.png", png5)
+        ]
+        try makeCBZ(at: cbzURL, files: files)
+
+        let archive = try Archive(url: cbzURL, accessMode: .read)
+        var entriesByPath: [String: Entry] = [:]
+        for item in files {
+            entriesByPath[item.path] = try #require(archive[item.path])
+        }
+
+        let reader = ComicArchiveReader(
+            archiveURL: cbzURL,
+            archive: archive,
+            entriesByPath: entriesByPath,
+            readerCacheCountLimit: 2,
+            thumbnailCacheCountLimit: 2
+        )
+
+        // Populate main reader imageCache with page 1.
+        _ = try #require(reader.decodedImage(for: "01.png", maxPixelSize: 64, cacheKind: .reader))
+        #expect(reader.cachedImage(for: "01.png", maxPixelSize: 64, cacheKind: .reader) != nil)
+
+        // Render thumbnails for all 5 pages via ComicImagePage.thumbnail (uses .thumbnail cache).
+        for item in files {
+            let page = ComicImagePage(
+                archiveURL: cbzURL,
+                entryPath: item.path,
+                pixelSize: CGSize(width: 64, height: 64),
+                reader: reader
+            )
+            _ = page.thumbnail(of: CGSize(width: 32, height: 32), for: .mediaBox)
+        }
+
+        // Thumbnail rendering must not evict page 1 from reader cache or pollute reader cache with page 2.
+        #expect(reader.cachedImage(for: "01.png", maxPixelSize: 64, cacheKind: .reader) != nil)
+        #expect(reader.cachedImage(for: "02.png", maxPixelSize: 64, cacheKind: .reader) == nil)
+        #expect(reader.cachedImage(for: "05.png", maxPixelSize: 64, cacheKind: .thumbnail) != nil)
     }
 }
