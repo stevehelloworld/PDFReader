@@ -49,4 +49,35 @@ enum PageSlidePolicy {
         let allowed = isForward(translationX: translationX, isRTL: isRTL) ? canGoForward : canGoBackward
         return allowed ? translationX : translationX * rubberBand
     }
+
+    /// Monotonic generation token for Reduce Motion slide animations so stale
+    /// completion callbacks from interrupted/cancelled drags are ignored.
+    struct AnimationGate: Equatable {
+        private(set) var currentToken: UInt64 = 0
+
+        @discardableResult
+        mutating func nextToken() -> UInt64 {
+            currentToken &+= 1
+            return currentToken
+        }
+
+        func isCurrent(_ token: UInt64) -> Bool {
+            token == currentToken
+        }
+    }
+
+    /// When the Reduce Motion interactive slide is active or animating, the slide pan
+    /// owns horizontal drags and must not run simultaneously with other pan/scroll/swipe
+    /// gestures. Otherwise keep simultaneous recognition enabled for zoomed panning and
+    /// normal PDFKit scrolling.
+    static func shouldPanRecognizeSimultaneously(
+        usesInteractiveSlide: Bool,
+        isSliding: Bool,
+        otherIsPanOrSwipe: Bool
+    ) -> Bool {
+        if usesInteractiveSlide || isSliding {
+            return !otherIsPanOrSwipe
+        }
+        return true
+    }
 }

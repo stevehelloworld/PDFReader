@@ -48,4 +48,29 @@ struct PageSlidePolicyTests {
         #expect(PageSlidePolicy.displayedOffset(translationX: -100, isRTL: false, canGoForward: true, canGoBackward: true) == -100)
         #expect(PageSlidePolicy.displayedOffset(translationX: 100, isRTL: true, canGoForward: false, canGoBackward: true) == 25)
     }
+
+    @Test func animationGateInvalidatesPreviousTokensOnAdvance() {
+        var gate = PageSlidePolicy.AnimationGate()
+        let initial = gate.currentToken
+        #expect(gate.isCurrent(initial))
+
+        let dragToken = gate.nextToken()
+        #expect(dragToken != initial)
+        #expect(!gate.isCurrent(initial))
+        #expect(gate.isCurrent(dragToken))
+
+        let interruptedToken = gate.nextToken()
+        #expect(interruptedToken > dragToken)
+        #expect(!gate.isCurrent(dragToken))
+        #expect(gate.isCurrent(interruptedToken))
+    }
+
+    @Test func panSimultaneousRecognitionBlockedDuringInteractiveSlide() {
+        #expect(!PageSlidePolicy.shouldPanRecognizeSimultaneously(usesInteractiveSlide: true, isSliding: false, otherIsPanOrSwipe: true))
+        #expect(!PageSlidePolicy.shouldPanRecognizeSimultaneously(usesInteractiveSlide: true, isSliding: true, otherIsPanOrSwipe: true))
+        #expect(!PageSlidePolicy.shouldPanRecognizeSimultaneously(usesInteractiveSlide: false, isSliding: true, otherIsPanOrSwipe: true))
+        #expect(PageSlidePolicy.shouldPanRecognizeSimultaneously(usesInteractiveSlide: true, isSliding: false, otherIsPanOrSwipe: false))
+        #expect(PageSlidePolicy.shouldPanRecognizeSimultaneously(usesInteractiveSlide: false, isSliding: false, otherIsPanOrSwipe: true))
+        #expect(PageSlidePolicy.shouldPanRecognizeSimultaneously(usesInteractiveSlide: false, isSliding: false, otherIsPanOrSwipe: false))
+    }
 }

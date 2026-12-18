@@ -121,10 +121,28 @@ enum PDFViewConfigurator {
         }
     }
 
+    static func fitWidthScaleFactor(
+        pageBounds: CGRect,
+        rotation: Int,
+        viewportWidth: CGFloat,
+        isBookMode: Bool
+    ) -> CGFloat {
+        let normalizedRotation = ((rotation % 360) + 360) % 360
+        let isQuarterTurn = normalizedRotation == 90 || normalizedRotation == 270
+        let effectivePageWidth = isQuarterTurn ? pageBounds.height : pageBounds.width
+        let safeViewportWidth = viewportWidth.isFinite ? max(viewportWidth, 1) : 1
+        let pageCount: CGFloat = isBookMode ? 2 : 1
+        let interPageSpacing: CGFloat = isBookMode ? 16 : 0
+        let availablePageWidth = max((safeViewportWidth - interPageSpacing) / pageCount, 1)
+        let safePageWidth = effectivePageWidth.isFinite ? max(effectivePageWidth, 1) : 1
+        return availablePageWidth / safePageWidth
+    }
+
     static func applyZoom(
         to pdfView: PDFView,
         level: ZoomLevel,
         readingMode: ReadingMode,
+        viewportWidth: CGFloat? = nil,
         forceRecalculation: Bool = false
     ) {
         switch level {
@@ -136,13 +154,18 @@ enum PDFViewConfigurator {
         case .fitWidth:
             pdfView.autoScales = false
             if let page = pdfView.currentPage {
-                let pageBounds = page.bounds(for: .mediaBox)
-                let viewWidth = max(pdfView.bounds.width, 1)
-                let pageWidth = pageBounds.width
-                let pageCount = readingMode.isBookMode ? CGFloat(2) : CGFloat(1)
-                let interPageSpacing = readingMode.isBookMode ? CGFloat(16) : CGFloat(0)
-                let availablePageWidth = max((viewWidth - interPageSpacing) / pageCount, 1)
-                pdfView.scaleFactor = availablePageWidth / max(pageWidth, 1)
+                let effectiveViewportWidth: CGFloat
+                if let viewportWidth, viewportWidth.isFinite, viewportWidth > 1 {
+                    effectiveViewportWidth = viewportWidth
+                } else {
+                    effectiveViewportWidth = pdfView.bounds.width
+                }
+                pdfView.scaleFactor = fitWidthScaleFactor(
+                    pageBounds: page.bounds(for: .mediaBox),
+                    rotation: page.rotation,
+                    viewportWidth: effectiveViewportWidth,
+                    isBookMode: readingMode.isBookMode
+                )
             }
         default:
             pdfView.autoScales = false
@@ -328,6 +351,7 @@ struct macOS_PDFKitView: NSViewRepresentable {
                 to: nsView,
                 level: zoomLevel,
                 readingMode: readingMode,
+                viewportWidth: viewportSize.width,
                 forceRecalculation: true
             )
             c.appliedMode = readingMode
@@ -355,8 +379,10 @@ struct macOS_PDFKitView: NSViewRepresentable {
                     to: nsView,
                     level: zoomLevel,
                     readingMode: readingMode,
+                    viewportWidth: c.parent.viewportSize.width,
                     forceRecalculation: true
                 )
+                pageSource.clearPageProtection(in: document)
                 c.isProgrammaticNavigation = false
                 c.isProgrammaticSuppressed = false
             }
@@ -365,7 +391,12 @@ struct macOS_PDFKitView: NSViewRepresentable {
         // Zoom (diff only)
         if !displayModeChanged,
            (c.appliedZoom != zoomLevel || c.appliedViewportSize != viewportSize) {
-            PDFViewConfigurator.applyZoom(to: nsView, level: zoomLevel, readingMode: readingMode)
+            PDFViewConfigurator.applyZoom(
+                to: nsView,
+                level: zoomLevel,
+                readingMode: readingMode,
+                viewportWidth: viewportSize.width
+            )
             c.appliedZoom = zoomLevel
             c.appliedViewportSize = viewportSize
         }
@@ -382,11 +413,14 @@ struct macOS_PDFKitView: NSViewRepresentable {
            let targetPage = document.page(at: currentPage - 1) {
             let pageDiffers = c.appliedPage != currentPage
             if c.needsPageRestore || (pageDiffers && !c.isProgrammaticSuppressed) {
+                let refreshID = c.displayRefreshID
                 c.isProgrammaticNavigation = true
                 nsView.go(to: targetPage)
                 c.appliedPage = currentPage
                 c.needsPageRestore = false
                 DispatchQueue.main.async {
+                    guard !c.isDismantled, c.displayRefreshID == refreshID else { return }
+                    pageSource.clearPageProtection(in: document)
                     c.isProgrammaticNavigation = false
                 }
             }
@@ -566,6 +600,7 @@ struct iOS_PDFKitView: UIViewRepresentable {
         horizontalPan.delegate = context.coordinator
         horizontalPan.cancelsTouchesInView = false
         horizontalPan.maximumNumberOfTouches = 1
+        context.coordinator.horizontalPan = horizontalPan
         pdfView.addGestureRecognizer(horizontalPan)
 
         // Chrome toggle. Waits for any double-tap (PDFKit zoom, ours) to fail via the
@@ -632,6 +667,7 @@ struct iOS_PDFKitView: UIViewRepresentable {
                 to: uiView,
                 level: zoomLevel,
                 readingMode: readingMode,
+                viewportWidth: viewportSize.width,
                 forceRecalculation: true
             )
             c.appliedMode = readingMode
@@ -657,15 +693,22 @@ struct iOS_PDFKitView: UIViewRepresentable {
                     to: uiView,
                     level: zoomLevel,
                     readingMode: readingMode,
+                    viewportWidth: c.parent.viewportSize.width,
                     forceRecalculation: true
                 )
+                pageSource.clearPageProtection(in: document)
                 c.isProgrammaticNavigation = false
             }
         }
 
         if !displayModeChanged,
            (c.appliedZoom != zoomLevel || c.appliedViewportSize != viewportSize) {
-            PDFViewConfigurator.applyZoom(to: uiView, level: zoomLevel, readingMode: readingMode)
+            PDFViewConfigurator.applyZoom(
+                to: uiView,
+                level: zoomLevel,
+                readingMode: readingMode,
+                viewportWidth: viewportSize.width
+            )
             c.appliedZoom = zoomLevel
             c.appliedViewportSize = viewportSize
         }
@@ -680,11 +723,14 @@ struct iOS_PDFKitView: UIViewRepresentable {
            let targetPage = document.page(at: currentPage - 1) {
             let pageDiffers = c.appliedPage != currentPage
             if c.needsPageRestore || (pageDiffers && !c.isProgrammaticNavigation) {
+                let refreshID = c.displayRefreshID
                 c.isProgrammaticNavigation = true
                 uiView.go(to: targetPage)
                 c.appliedPage = currentPage
                 c.needsPageRestore = false
                 DispatchQueue.main.async {
+                    guard !c.isDismantled, c.displayRefreshID == refreshID else { return }
+                    pageSource.clearPageProtection(in: document)
                     c.isProgrammaticNavigation = false
                 }
                 c.slideInIfPending(uiView)
@@ -702,6 +748,7 @@ struct iOS_PDFKitView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PDFView, coordinator: Coordinator) {
         coordinator.isDismantled = true
+        coordinator.cancelPendingSlide(on: uiView)
         coordinator.parent.pageSource.detach(uiView)
         NotificationCenter.default.removeObserver(
             coordinator,
@@ -725,11 +772,13 @@ struct iOS_PDFKitView: UIViewRepresentable {
         var isProgrammaticNavigation = false
         var displayRefreshID = 0
         var isDismantled = false
+        weak var horizontalPan: UIPanGestureRecognizer?
         private var swipeStartPage: Int?
         /// Reduce Motion slide: a drag is moving the page, or a turn is animating.
         private var isSliding = false
         /// Set while the old page is off screen, waiting for the new page to slide in.
         private var pendingSlideInFrom: CGFloat?
+        private var slideAnimationGate = PageSlidePolicy.AnimationGate()
 
         init(parent: iOS_PDFKitView) {
             self.parent = parent
@@ -830,7 +879,16 @@ struct iOS_PDFKitView: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            true
+            if gestureRecognizer === horizontalPan || otherGestureRecognizer === horizontalPan {
+                let other = gestureRecognizer === horizontalPan ? otherGestureRecognizer : gestureRecognizer
+                let otherIsPanOrSwipe = other is UIPanGestureRecognizer || other is UISwipeGestureRecognizer
+                return PageSlidePolicy.shouldPanRecognizeSimultaneously(
+                    usesInteractiveSlide: usesInteractiveSlide,
+                    isSliding: isSliding,
+                    otherIsPanOrSwipe: otherIsPanOrSwipe
+                )
+            }
+            return true
         }
 
         @objc func handleHorizontalPan(_ gesture: UIPanGestureRecognizer) {
@@ -897,15 +955,21 @@ struct iOS_PDFKitView: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            guard gestureRecognizer is UIPanGestureRecognizer,
+            guard gestureRecognizer === horizontalPan,
                   let pdfView = gestureRecognizer.view as? PDFView,
                   usesInteractiveSlide,
                   otherGestureRecognizer is UIPanGestureRecognizer,
                   let otherView = otherGestureRecognizer.view,
-                  otherView !== pdfView,
-                  !otherView.isDescendant(of: pdfView) else { return false }
-            // Pans on the reader's ancestors are the navigation swipe backs.
-            return pdfView.isDescendant(of: otherView)
+                  otherView !== pdfView else { return false }
+            if !otherView.isDescendant(of: pdfView) {
+                // Pans on the reader's ancestors are the navigation swipe backs.
+                return pdfView.isDescendant(of: otherView)
+            }
+            if let scrollView = otherView as? UIScrollView,
+               otherGestureRecognizer === scrollView.panGestureRecognizer {
+                return true
+            }
+            return false
         }
 
         // MARK: Reduce Motion slide
@@ -923,6 +987,13 @@ struct iOS_PDFKitView: UIViewRepresentable {
             parent.readingMode.pageAfterTurn(from: parent.currentPage, totalPages: document.pageCount, forward: forward) != nil
         }
 
+        func cancelPendingSlide(on pdfView: PDFView) {
+            slideAnimationGate.nextToken()
+            pendingSlideInFrom = nil
+            isSliding = false
+            pdfView.layer.removeAnimation(forKey: "pageSlide")
+        }
+
         private func handleSlide(_ gesture: UIPanGestureRecognizer, in pdfView: PDFView, document: PDFDocument) {
             // Measured in the superview, which the slide never moves.
             let space = pdfView.superview ?? pdfView
@@ -934,6 +1005,7 @@ struct iOS_PDFKitView: UIViewRepresentable {
             case .began:
                 isSliding = true
                 pendingSlideInFrom = nil
+                setSlideOffset(0, on: pdfView)
             case .changed:
                 let offset = PageSlidePolicy.displayedOffset(
                     translationX: translationX, isRTL: isRTL, canGoForward: canForward, canGoBackward: canBackward
@@ -965,13 +1037,16 @@ struct iOS_PDFKitView: UIViewRepresentable {
             let width = pdfView.bounds.width
             let exitX = translationX < 0 ? -width : width
             setSlideOffset(exitX, on: pdfView, duration: 0.18, timing: .easeIn) { [weak self] in
-                guard let self, !self.isDismantled else { return }
-                self.setSlideOffset(-exitX, on: pdfView)
+                guard let self else { return }
+                let pendingToken = self.setSlideOffset(-exitX, on: pdfView)
                 self.pendingSlideInFrom = -exitX
                 if outcome == .turnForward { self.parent.onNext() } else { self.parent.onPrevious() }
                 // updateUIView slides the new page in once it is shown; this covers a turn that never lands.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.slideInIfPending(pdfView)
+                    guard let self,
+                          !self.isDismantled,
+                          self.slideAnimationGate.isCurrent(pendingToken) else { return }
+                    self.slideInIfPending(pdfView)
                 }
             }
         }
@@ -984,21 +1059,30 @@ struct iOS_PDFKitView: UIViewRepresentable {
 
         /// Moves the page's layers, not the view: SwiftUI owns the PDFView's frame and
         /// undoes a view transform on its next layout pass.
+        @discardableResult
         private func setSlideOffset(
             _ x: CGFloat,
             on pdfView: PDFView,
             duration: CFTimeInterval = 0,
             timing: CAMediaTimingFunctionName = .easeOut,
             completion: (() -> Void)? = nil
-        ) {
+        ) -> UInt64 {
             let layer = pdfView.layer
             let keyPath = "sublayerTransform.translation.x"
             let from = (layer.presentation()?.value(forKeyPath: keyPath) as? NSNumber)?.doubleValue
                 ?? (layer.value(forKeyPath: keyPath) as? NSNumber)?.doubleValue ?? 0
+            let token = slideAnimationGate.nextToken()
             layer.removeAnimation(forKey: "pageSlide")
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            CATransaction.setCompletionBlock(completion)
+            if let completion {
+                CATransaction.setCompletionBlock { [weak self] in
+                    guard let self,
+                          !self.isDismantled,
+                          self.slideAnimationGate.isCurrent(token) else { return }
+                    completion()
+                }
+            }
             layer.setValue(x, forKeyPath: keyPath)
             if duration > 0 {
                 let animation = CABasicAnimation(keyPath: keyPath)
@@ -1009,6 +1093,7 @@ struct iOS_PDFKitView: UIViewRepresentable {
                 layer.add(animation, forKey: "pageSlide")
             }
             CATransaction.commit()
+            return token
         }
 
         deinit {

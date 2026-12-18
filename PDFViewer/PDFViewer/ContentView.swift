@@ -951,9 +951,9 @@ struct ContentView: View {
                         .onEnded { result in
                             switch result {
                             case .first:
-                                toggleReaderChrome()
-                            case .second:
                                 handleReaderDoubleTap()
+                            case .second:
+                                toggleReaderChrome()
                             }
                         }
                 )
@@ -1243,12 +1243,16 @@ struct ContentView: View {
             iOSColumnVisibility = .detailOnly
         case .switchToSinglePage(let spread):
             foldForcedSingleFrom = spread
-            captureVisiblePage()
-            readingMode = .singlePage
+            if readingMode != .singlePage {
+                captureVisiblePage()
+                readingMode = .singlePage
+            }
         case .restore(let spread):
             foldForcedSingleFrom = nil
-            captureVisiblePage()
-            readingMode = spread
+            if readingMode != spread {
+                captureVisiblePage()
+                readingMode = spread
+            }
         }
     }
     #endif
@@ -1465,6 +1469,9 @@ struct ContentView: View {
         pendingSelection = nil
         saveTask?.cancel()
         saveCurrentProgress()
+        if let previousDocument = document {
+            pdfViewPageSource.clearPageProtection(in: previousDocument)
+        }
 
         let previousURL = currentFileURL
         applyLoaded(loaded, restoring: progress)
