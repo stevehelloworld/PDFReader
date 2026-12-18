@@ -37,6 +37,24 @@ private final class FakeKVS: KeyValueCloudStore {
     }
 }
 
+private final class ExternalChangeCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var batches: [Set<String>] = []
+
+    func append(_ ids: Set<String>) {
+        lock.lock()
+        batches.append(ids)
+        lock.unlock()
+    }
+
+    var snapshot: [Set<String>] {
+        lock.lock()
+        let copy = batches
+        lock.unlock()
+        return copy
+    }
+}
+
 @MainActor
 struct ReadingProgressStoreTests {
     private func makeDefaults() -> (defaults: UserDefaults, suiteName: String) {
@@ -334,5 +352,211 @@ struct ReadingProgressStoreTests {
         secondLaunch.start()
 
         #expect(secondLaunch.pageIndex(for: "offline-book") == 9)
+    }
+
+    @Test func externalChangeNotifiesAffectedBookIDsOnlyWhenRemoteIsNewer() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let cloud = FakeKVS()
+        let center = NotificationCenter()
+        let nowTime = 5_000.0
+        let store = makeStore(
+            cloud: cloud,
+            defaults: defaults,
+            currentTime: { nowTime },
+            notificationCenter: center
+        )
+        store.start()
+
+        store.record(pageIndex: 10, for: "book-newer")
+        store.record(pageIndex: 20, for: "book-older")
+        store.record(pageIndex: 30, for: "book-equal")
+        store.flush()
+
+        let collector = ExternalChangeCollector()
+        let observer = center.addObserver(
+            forName: ReadingProgressStore.progressDidChangeExternallyNotification,
+            object: store,
+            queue: nil
+        ) { notification in
+            if let ids = notification.userInfo?[ReadingProgressStore.changedBookIDsUserInfoKey] as? Set<String> {
+                collector.append(ids)
+            }
+        }
+        defer { center.removeObserver(observer) }
+
+        cloud.storage["p.book-newer"] = [NSNumber(value: Int64(15)), NSNumber(value: Int64(6_000_000))]
+        cloud.storage["p.book-older"] = [NSNumber(value: Int64(2)), NSNumber(value: Int64(4_000_000))]
+        cloud.storage["p.book-equal"] = [NSNumber(value: Int64(99)), NSNumber(value: Int64(5_000_000))]
+
+        center.post(
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: cloud,
+            userInfo: [
+                NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreServerChange,
+                NSUbiquitousKeyValueStoreChangedKeysKey: [
+                    "p.book-newer",
+                    "p.book-older",
+                    "p.book-equal"
+                ]
+            ]
+        )
+
+        #expect(collector.snapshot.count == 1)
+        #expect(collector.snapshot.first == Set(["book-newer"]))
+        #expect(store.pageIndex(for: "book-newer") == 15)
+        #expect(store.pageIndex(for: "book-older") == 20)
+        #expect(store.pageIndex(for: "book-equal") == 30)
+
+        // Older/equal-only external change must not emit notification or regress state.
+        cloud.storage["p.book-newer"] = [NSNumber(value: Int64(1)), NSNumber(value: Int64(5_500_000))]
+        center.post(
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: cloud,
+            userInfo: [
+                NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreServerChange,
+                NSUbiquitousKeyValueStoreChangedKeysKey: ["p.book-newer"]
+            ]
+        )
+
+        #expect(collector.snapshot.count == 1)
+        #expect(store.pageIndex(for: "book-newer") == 15)
+    }
+
+    @Test func externalDeletionRemovesLocalEntryAndPreventsResurrectionOnMerge() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let cloud = FakeKVS()
+        let center = NotificationCenter()
+        let store = makeStore(
+            cloud: cloud,
+            defaults: defaults,
+            currentTime: { 1_000.0 },
+            notificationCenter: center
+        )
+        store.start()
+
+        store.record(pageIndex: 4, for: "book-deleted-event")
+        store.record(pageIndex: 7, for: "book-deleted-quietly")
+        store.record(pageIndex: 9, for: "book-kept")
+        store.flush()
+        cloud.setCalls.removeAll()
+
+        // Simulate remote deletion notified via ServerChange changedKeys.
+        cloud.storage.removeValue(forKey: "p.book-deleted-event")
+        center.post(
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: cloud,
+            userInfo: [
+                NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreServerChange,
+                NSUbiquitousKeyValueStoreChangedKeysKey: ["p.book-deleted-event"]
+            ]
+        )
+
+        #expect(store.pageIndex(for: "book-deleted-event") == nil)
+
+        // Simulate previously synced key missing from cloud on subsequent mergeAll.
+        cloud.storage.removeValue(forKey: "p.book-deleted-quietly")
+        store.mergeAll()
+        store.flush()
+
+        #expect(store.pageIndex(for: "book-deleted-quietly") == nil)
+        #expect(cloud.storage["p.book-deleted-event"] == nil)
+        #expect(cloud.storage["p.book-deleted-quietly"] == nil)
+        #expect(!cloud.setCalls.contains { $0.key == "p.book-deleted-event" || $0.key == "p.book-deleted-quietly" })
+        #expect(store.pageIndex(for: "book-kept") == 9)
+
+        // Persisted local store also reflects the deletions.
+        let reloaded = makeStore(cloud: FakeKVS(), defaults: defaults, currentTime: { 1_000.0 })
+        #expect(reloaded.pageIndex(for: "book-deleted-event") == nil)
+        #expect(reloaded.pageIndex(for: "book-deleted-quietly") == nil)
+        #expect(reloaded.pageIndex(for: "book-kept") == 9)
+    }
+
+    @Test func quotaViolationEvictsOldestEntriesEvenBelowPruneTargetAndSparesActiveBook() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let cloud = FakeKVS()
+        let center = NotificationCenter()
+        var nowTime = 100.0
+        let store = makeStore(
+            cloud: cloud,
+            defaults: defaults,
+            currentTime: { nowTime },
+            notificationCenter: center,
+            maxEntries: 900,
+            pruneTarget: 800
+        )
+        store.start()
+
+        for i in 1...5 {
+            nowTime = Double(i * 10)
+            store.record(pageIndex: i, for: "book-\(i)")
+        }
+        store.flush()
+        #expect(cloud.storage.keys.filter { $0.hasPrefix("p.") }.count == 5)
+
+        // 5 entries <= 800 pruneTarget: quota violation must still evict oldest 20% (1 entry).
+        center.post(
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: cloud,
+            userInfo: [
+                NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreQuotaViolationChange
+            ]
+        )
+
+        #expect(store.pageIndex(for: "book-1") == nil)
+        #expect(cloud.storage["p.book-1"] == nil)
+        #expect(store.pageIndex(for: "book-2") == 2)
+        #expect(cloud.storage.keys.filter { $0.hasPrefix("p.") }.count == 4)
+
+        // Active book should be spared even if it is the oldest remaining entry.
+        store.activeBookID = "book-2"
+        center.post(
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: cloud,
+            userInfo: [
+                NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreQuotaViolationChange
+            ]
+        )
+
+        #expect(store.pageIndex(for: "book-2") == 2)
+        #expect(cloud.storage["p.book-2"] != nil)
+        #expect(store.pageIndex(for: "book-3") == nil)
+        #expect(cloud.storage["p.book-3"] == nil)
+        #expect(cloud.storage.keys.filter { $0.hasPrefix("p.") }.count == 3)
+
+        let reloaded = makeStore(cloud: FakeKVS(), defaults: defaults, currentTime: { nowTime })
+        #expect(reloaded.pageIndex(for: "book-1") == nil)
+        #expect(reloaded.pageIndex(for: "book-3") == nil)
+        #expect(reloaded.pageIndex(for: "book-2") == 2)
+    }
+
+    @Test func progressSaveGuardSuppressesProgrammaticChangesOnly() {
+        var guardState = ReadingProgressSaveGuard()
+
+        // Initial restore changing page (1 -> 42): suppressed once, then user turns record.
+        guardState.suppress(targetPage: 42, currentPage: 1)
+        #expect(!guardState.shouldRecord(newPage: 42))
+        #expect(guardState.shouldRecord(newPage: 43))
+        #expect(guardState.shouldRecord(newPage: 42))
+
+        // Initial restore to same page (1 -> 1): onChange won't fire, so first user turn must record.
+        guardState.suppress(targetPage: 1, currentPage: 1)
+        #expect(guardState.suppressedPage == nil)
+        #expect(guardState.shouldRecord(newPage: 2))
+
+        // External KVS update (10 -> 25): suppressed once, subsequent user turn records.
+        guardState.suppress(targetPage: 25, currentPage: 10)
+        #expect(!guardState.shouldRecord(newPage: 25))
+        #expect(guardState.shouldRecord(newPage: 26))
+
+        // User changes to another page before suppressed page arrives: clears suppression cleanly.
+        guardState.suppress(targetPage: 42, currentPage: 1)
+        #expect(guardState.shouldRecord(newPage: 50))
+        #expect(guardState.suppressedPage == nil)
     }
 }

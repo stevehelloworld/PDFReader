@@ -13,6 +13,7 @@ struct ContentView: View {
     // Document session
     @State private var document: PDFDocument?
     @State private var currentFileURL: URL?
+    @State private var activeSecurityScopedURL: URL?
     @State private var currentFileName: String?
     @State private var currentFileID: String?
     @State private var currentBookmark: Data?
@@ -75,6 +76,8 @@ struct ContentView: View {
     @State private var saveTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?
     @State private var activeLoadRequest: UUID?
+    @State private var progressSaveGuard = ReadingProgressSaveGuard()
+    @State private var lastLocalPageChangeTimestamp: Double?
 
     @ObservedObject private var historyManager = PDFHistoryManager.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -116,9 +119,19 @@ struct ContentView: View {
             guard oldPage != newPage else { return }
             pageInputText = "\(newPage)"
             scheduleSaveProgress()
-            if let bookID = currentBookID {
+            let shouldRecord = progressSaveGuard.shouldRecord(newPage: newPage)
+            if shouldRecord, let bookID = currentBookID {
                 ReadingProgressStore.shared.record(pageIndex: newPage - 1, for: bookID)
+                lastLocalPageChangeTimestamp = ReadingProgressStore.shared.entry(for: bookID)?.updatedAt
             }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: ReadingProgressStore.progressDidChangeExternallyNotification,
+                object: ReadingProgressStore.shared
+            )
+        ) { notification in
+            handleExternalProgressUpdate(notification)
         }
         .onChange(of: readingMode) { _, _ in scheduleSaveProgress() }
         .onChange(of: isContinuous) { _, _ in scheduleSaveProgress() }
@@ -136,9 +149,10 @@ struct ContentView: View {
             cancelSearch()
             activeLoadRequest = nil
             saveCurrentProgress()
-            if let currentFileURL {
-                SecurityScopedURLResolver.stopAccess(currentFileURL)
+            if let bookID = currentBookID, ReadingProgressStore.shared.activeBookID == bookID {
+                ReadingProgressStore.shared.activeBookID = nil
             }
+            releaseActiveSecurityScopedURL()
         }
         .modifier(OpenURLModifier { url in
             Task { await loadPDF(from: url) }
@@ -1473,10 +1487,11 @@ struct ContentView: View {
             pdfViewPageSource.clearPageProtection(in: previousDocument)
         }
 
-        let previousURL = currentFileURL
+        let previousScopedURL = activeSecurityScopedURL
+        activeSecurityScopedURL = loaded.url
         applyLoaded(loaded, restoring: progress)
-        if let previousURL {
-            SecurityScopedURLResolver.stopAccess(previousURL)
+        if let previousScopedURL {
+            SecurityScopedURLResolver.stopAccess(previousScopedURL)
         }
     }
 
@@ -1487,12 +1502,15 @@ struct ContentView: View {
         currentFileID = loaded.fileID
         currentBookmark = loaded.bookmarkData
         currentBookID = loaded.bookID
+        ReadingProgressStore.shared.activeBookID = loaded.bookID
+        lastLocalPageChangeTimestamp = nil
         totalPages = loaded.document.pageCount
 
         let syncedPage: Int? = loaded.bookID
             .flatMap { ReadingProgressStore.shared.pageIndex(for: $0) }
             .map { min(max($0 + 1, 1), totalPages) }
 
+        let restoredPage: Int
         if let progress {
             if let mode = ReadingMode(rawValue: progress.readingMode) {
                 readingMode = mode
@@ -1502,18 +1520,15 @@ struct ContentView: View {
                 appearance = app
             }
             currentZoom = ZoomLevel(rawValue: progress.zoomLevel) ?? .fitPage
-            let page = syncedPage ?? min(max(progress.currentPage, 1), totalPages)
-            currentPage = page
-            pageInputText = "\(page)"
+            restoredPage = syncedPage ?? min(max(progress.currentPage, 1), totalPages)
         } else {
             readingMode = .singlePage
             isContinuous = false
             appearance = .automatic
             currentZoom = .fitPage
-            let page = syncedPage ?? 1
-            currentPage = page
-            pageInputText = "\(page)"
+            restoredPage = syncedPage ?? 1
         }
+        applyProgrammaticPageChange(restoredPage, in: loaded.document)
 
         let entry = RecentFile(
             path: loaded.url.path,
@@ -1550,6 +1565,40 @@ struct ContentView: View {
             errorMessage = error.localizedDescription
         }
         showError = true
+    }
+
+    private func releaseActiveSecurityScopedURL() {
+        guard let url = activeSecurityScopedURL else { return }
+        activeSecurityScopedURL = nil
+        SecurityScopedURLResolver.stopAccess(url)
+    }
+
+    private func applyProgrammaticPageChange(_ pageNumber: Int, in document: PDFDocument) {
+        guard pageNumber >= 1, pageNumber <= document.pageCount else { return }
+        pdfViewPageSource.clearPageProtection(in: document)
+        progressSaveGuard.suppress(targetPage: pageNumber, currentPage: currentPage)
+        currentPage = pageNumber
+        pageInputText = "\(pageNumber)"
+    }
+
+    private func handleExternalProgressUpdate(_ notification: Notification) {
+        guard let bookID = currentBookID,
+              let document,
+              totalPages > 0,
+              let changedBookIDs = notification.userInfo?[ReadingProgressStore.changedBookIDsUserInfoKey] as? Set<String>,
+              changedBookIDs.contains(bookID),
+              let remoteEntry = ReadingProgressStore.shared.entry(for: bookID)
+        else { return }
+
+        if let lastLocalTimestamp = lastLocalPageChangeTimestamp,
+           remoteEntry.updatedAt <= lastLocalTimestamp {
+            return
+        }
+
+        let targetPage = min(max(remoteEntry.pageIndex + 1, 1), totalPages)
+        guard targetPage != currentPage else { return }
+
+        applyProgrammaticPageChange(targetPage, in: document)
     }
 
     // MARK: - Progress

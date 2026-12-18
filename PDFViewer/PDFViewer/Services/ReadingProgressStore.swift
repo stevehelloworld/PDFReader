@@ -10,6 +10,31 @@ protocol KeyValueCloudStore: AnyObject {
 
 extension NSUbiquitousKeyValueStore: KeyValueCloudStore {}
 
+/// Suppresses `ReadingProgressStore` write-back for programmatic page changes
+/// (initial document restore or applying an external iCloud update) without
+/// swallowing subsequent user-initiated page turns.
+struct ReadingProgressSaveGuard: Equatable {
+    private(set) var suppressedPage: Int?
+
+    /// Arm suppression only when `targetPage != currentPage` (since SwiftUI's
+    /// `onChange(of: currentPage)` will not fire if the page value is unchanged).
+    mutating func suppress(targetPage: Int, currentPage: Int) {
+        suppressedPage = (targetPage != currentPage) ? targetPage : nil
+    }
+
+    /// Returns `true` if `newPage` should be recorded to `ReadingProgressStore`,
+    /// or `false` if this change matches the pending programmatic page change.
+    /// Always clears any pending suppression so subsequent user turns record normally.
+    mutating func shouldRecord(newPage: Int) -> Bool {
+        defer { suppressedPage = nil }
+        return suppressedPage != newPage
+    }
+
+    mutating func reset() {
+        suppressedPage = nil
+    }
+}
+
 @MainActor
 final class ReadingProgressStore {
     struct Entry: Codable, Equatable, Sendable {
@@ -24,6 +49,11 @@ final class ReadingProgressStore {
 
     static let localStorageKey = "readingProgress_v1"
     static let cloudKeyPrefix = "p."
+    static let progressDidChangeExternallyNotification = Notification.Name("ReadingProgressStore.progressDidChangeExternally")
+    static let changedBookIDsUserInfoKey = "changedBookIDs"
+
+    /// Currently open book ID in the active reader; spared during quota eviction when other entries exist.
+    var activeBookID: String?
 
     private let cloud: KeyValueCloudStore
     private let defaults: UserDefaults
@@ -36,6 +66,7 @@ final class ReadingProgressStore {
     private var entries: [String: Entry] = [:]
     private var pendingCloudWrites: Set<String> = []
     private var pendingCloudRemovals: Set<String> = []
+    private var syncedBookIDs: Set<String> = []
     private nonisolated(unsafe) var debounceTask: Task<Void, Never>?
     private nonisolated(unsafe) var externalChangeObserver: NSObjectProtocol?
 
@@ -102,17 +133,22 @@ final class ReadingProgressStore {
 
         for bookID in pendingCloudRemovals {
             cloud.removeObject(forKey: Self.cloudKey(for: bookID))
+            syncedBookIDs.remove(bookID)
         }
         pendingCloudRemovals.removeAll()
 
         for bookID in pendingCloudWrites {
             if let entry = entries[bookID] {
                 cloud.set(Self.encodeCloudValue(entry), forKey: Self.cloudKey(for: bookID))
+                syncedBookIDs.insert(bookID)
             }
         }
         pendingCloudWrites.removeAll()
 
-        _ = pruneCloud(limit: maxEntries, target: pruneTarget)
+        let prunedCloud = pruneCloud(limit: maxEntries, target: pruneTarget)
+        if prunedCloud.localChanged {
+            saveLocal()
+        }
         _ = cloud.synchronize()
     }
 
@@ -147,6 +183,7 @@ final class ReadingProgressStore {
         var localChanged = false
         var cloudNeedsPush = false
         var seenBookIDs = Set<String>()
+        var externallyUpdatedBookIDs = Set<String>()
 
         for (key, rawValue) in dict where key.hasPrefix(Self.cloudKeyPrefix) {
             let bookID = String(key.dropFirst(Self.cloudKeyPrefix.count))
@@ -156,12 +193,21 @@ final class ReadingProgressStore {
                 bookID: bookID,
                 cloudRawValue: rawValue,
                 localChanged: &localChanged,
-                cloudNeedsPush: &cloudNeedsPush
+                cloudNeedsPush: &cloudNeedsPush,
+                externallyUpdatedBookIDs: &externallyUpdatedBookIDs
             )
         }
 
-        for bookID in entries.keys where !seenBookIDs.contains(bookID) {
-            pendingCloudRemovals.remove(bookID)
+        for bookID in Array(entries.keys) where !seenBookIDs.contains(bookID) {
+            if pendingCloudRemovals.contains(bookID) {
+                continue
+            }
+            if syncedBookIDs.contains(bookID) && !pendingCloudWrites.contains(bookID) {
+                entries.removeValue(forKey: bookID)
+                syncedBookIDs.remove(bookID)
+                localChanged = true
+                continue
+            }
             pendingCloudWrites.insert(bookID)
             cloudNeedsPush = true
         }
@@ -177,6 +223,7 @@ final class ReadingProgressStore {
         if pruned.cloudChanged {
             _ = cloud.synchronize()
         }
+        postExternalChangeIfNeeded(externallyUpdatedBookIDs)
     }
 
     func handleExternalChange(userInfo: [AnyHashable: Any]?) {
@@ -186,40 +233,58 @@ final class ReadingProgressStore {
             ?? (userInfo[NSUbiquitousKeyValueStoreChangeReasonKey] as? Int)
 
         if reason == NSUbiquitousKeyValueStoreQuotaViolationChange {
-            let pruned = prune(limit: pruneTarget, target: pruneTarget, pruneCloudNow: true)
-            if pruned.localChanged {
-                saveLocal()
-            }
-            if pruned.cloudChanged {
-                _ = cloud.synchronize()
-            }
+            evictForQuotaViolation()
             return
         }
 
-        if reason == NSUbiquitousKeyValueStoreInitialSyncChange
-            || reason == NSUbiquitousKeyValueStoreAccountChange {
+        let changedKeys = userInfo[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String]
+
+        if reason == NSUbiquitousKeyValueStoreAccountChange {
+            syncedBookIDs.removeAll()
+            if let changedKeys {
+                applyExternalDeletions(from: changedKeys)
+            }
             mergeAll()
             return
         }
 
-        guard let changedKeys = userInfo[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String] else {
+        if reason == NSUbiquitousKeyValueStoreInitialSyncChange {
+            if let changedKeys {
+                applyExternalDeletions(from: changedKeys)
+            }
+            mergeAll()
+            return
+        }
+
+        guard let changedKeys else {
             return
         }
 
         var localChanged = false
         var cloudNeedsPush = false
+        var externallyUpdatedBookIDs = Set<String>()
 
         for key in changedKeys where key.hasPrefix(Self.cloudKeyPrefix) {
             let bookID = String(key.dropFirst(Self.cloudKeyPrefix.count))
-            guard !bookID.isEmpty, let rawValue = cloud.object(forKey: key) else {
+            guard !bookID.isEmpty else {
                 continue
             }
-            mergeSingle(
-                bookID: bookID,
-                cloudRawValue: rawValue,
-                localChanged: &localChanged,
-                cloudNeedsPush: &cloudNeedsPush
-            )
+            if let rawValue = cloud.object(forKey: key) {
+                mergeSingle(
+                    bookID: bookID,
+                    cloudRawValue: rawValue,
+                    localChanged: &localChanged,
+                    cloudNeedsPush: &cloudNeedsPush,
+                    externallyUpdatedBookIDs: &externallyUpdatedBookIDs
+                )
+            } else {
+                if entries.removeValue(forKey: bookID) != nil {
+                    localChanged = true
+                }
+                pendingCloudWrites.remove(bookID)
+                pendingCloudRemovals.remove(bookID)
+                syncedBookIDs.remove(bookID)
+            }
         }
 
         let pruned = prune(limit: maxEntries, target: pruneTarget, pruneCloudNow: true)
@@ -233,6 +298,7 @@ final class ReadingProgressStore {
         if pruned.cloudChanged {
             _ = cloud.synchronize()
         }
+        postExternalChangeIfNeeded(externallyUpdatedBookIDs)
     }
 
     // MARK: - Merge & prune helpers
@@ -241,11 +307,13 @@ final class ReadingProgressStore {
         bookID: String,
         cloudRawValue: Any,
         localChanged: inout Bool,
-        cloudNeedsPush: inout Bool
+        cloudNeedsPush: inout Bool,
+        externallyUpdatedBookIDs: inout Set<String>
     ) {
         guard let cloudEntry = Self.decodeCloudValue(cloudRawValue) else {
             return
         }
+        syncedBookIDs.insert(bookID)
 
         if let localEntry = entries[bookID] {
             let cloudMillis = Self.toMillis(cloudEntry.updatedAt)
@@ -256,6 +324,7 @@ final class ReadingProgressStore {
                 pendingCloudWrites.remove(bookID)
                 pendingCloudRemovals.remove(bookID)
                 localChanged = true
+                externallyUpdatedBookIDs.insert(bookID)
             } else if localMillis > cloudMillis {
                 pendingCloudRemovals.remove(bookID)
                 pendingCloudWrites.insert(bookID)
@@ -266,70 +335,191 @@ final class ReadingProgressStore {
             pendingCloudWrites.remove(bookID)
             pendingCloudRemovals.remove(bookID)
             localChanged = true
+            externallyUpdatedBookIDs.insert(bookID)
+        }
+    }
+
+    private func postExternalChangeIfNeeded(_ bookIDs: Set<String>) {
+        let surviving = bookIDs.filter { entries[$0] != nil }
+        guard !surviving.isEmpty else { return }
+        notificationCenter.post(
+            name: Self.progressDidChangeExternallyNotification,
+            object: self,
+            userInfo: [Self.changedBookIDsUserInfoKey: surviving]
+        )
+    }
+
+    private func applyExternalDeletions(from changedKeys: [String]) {
+        var localChanged = false
+        for key in changedKeys where key.hasPrefix(Self.cloudKeyPrefix) {
+            let bookID = String(key.dropFirst(Self.cloudKeyPrefix.count))
+            guard !bookID.isEmpty, cloud.object(forKey: key) == nil else { continue }
+            if entries.removeValue(forKey: bookID) != nil {
+                localChanged = true
+            }
+            pendingCloudWrites.remove(bookID)
+            pendingCloudRemovals.remove(bookID)
+            syncedBookIDs.remove(bookID)
+        }
+        if localChanged {
+            saveLocal()
+        }
+    }
+
+    private func evictForQuotaViolation() {
+        var candidatesByBookID: [String: Double] = [:]
+        for (bookID, entry) in entries {
+            candidatesByBookID[bookID] = entry.updatedAt
+        }
+        for (key, value) in cloud.dictionaryRepresentation where key.hasPrefix(Self.cloudKeyPrefix) {
+            let bookID = String(key.dropFirst(Self.cloudKeyPrefix.count))
+            guard !bookID.isEmpty else { continue }
+            let cloudUpdatedAt = Self.decodeCloudValue(value)?.updatedAt ?? -Double.infinity
+            if let existing = candidatesByBookID[bookID] {
+                candidatesByBookID[bookID] = max(existing, cloudUpdatedAt)
+            } else {
+                candidatesByBookID[bookID] = cloudUpdatedAt
+            }
+        }
+
+        let totalCount = candidatesByBookID.count
+        guard totalCount > 0 else { return }
+
+        let quotaBatchCount = max(1, Int((Double(totalCount) * 0.2).rounded(.up)))
+        let overTargetCount = max(0, totalCount - pruneTarget)
+        let desiredRemoveCount = max(overTargetCount, quotaBatchCount)
+
+        let sorted = candidatesByBookID.sorted { lhs, rhs in
+            let lhsIsActive = (lhs.key == activeBookID)
+            let rhsIsActive = (rhs.key == activeBookID)
+            if lhsIsActive != rhsIsActive {
+                return !lhsIsActive
+            }
+            if lhs.value != rhs.value {
+                return lhs.value < rhs.value
+            }
+            return lhs.key < rhs.key
+        }
+
+        let nonActiveCount = sorted.reduce(into: 0) { count, item in
+            if item.key != activeBookID {
+                count += 1
+            }
+        }
+        let removeCount = nonActiveCount > 0 ? min(desiredRemoveCount, nonActiveCount) : 1
+
+        var localChanged = false
+        var cloudChanged = false
+
+        for (bookID, _) in sorted.prefix(removeCount) {
+            if entries.removeValue(forKey: bookID) != nil {
+                localChanged = true
+            }
+            let cloudKey = Self.cloudKey(for: bookID)
+            if cloud.object(forKey: cloudKey) != nil {
+                cloud.removeObject(forKey: cloudKey)
+                cloudChanged = true
+            }
+            pendingCloudWrites.remove(bookID)
+            pendingCloudRemovals.remove(bookID)
+            syncedBookIDs.remove(bookID)
+        }
+
+        if localChanged {
+            saveLocal()
+        }
+        if cloudChanged {
+            _ = cloud.synchronize()
         }
     }
 
     private func prune(limit: Int, target: Int, pruneCloudNow: Bool) -> (localChanged: Bool, cloudChanged: Bool) {
-        let localChanged = pruneLocal(limit: limit, target: target, pruneCloudNow: pruneCloudNow)
-        let cloudChanged = pruneCloudNow ? pruneCloud(limit: limit, target: target) : false
-        return (localChanged, cloudChanged)
+        let localResult = pruneLocal(limit: limit, target: target, pruneCloudNow: pruneCloudNow)
+        let cloudResult = pruneCloudNow ? pruneCloud(limit: limit, target: target) : (localChanged: false, cloudChanged: false)
+        return (
+            localChanged: localResult.localChanged || cloudResult.localChanged,
+            cloudChanged: localResult.cloudChanged || cloudResult.cloudChanged
+        )
     }
 
-    private func pruneLocal(limit: Int, target: Int, pruneCloudNow: Bool) -> Bool {
-        guard entries.count > limit else { return false }
+    @discardableResult
+    private func pruneLocal(limit: Int, target: Int, pruneCloudNow: Bool) -> (localChanged: Bool, cloudChanged: Bool) {
+        guard entries.count > limit else { return (false, false) }
 
         let removeCount = entries.count - target
-        guard removeCount > 0 else { return false }
+        guard removeCount > 0 else { return (false, false) }
 
         let sorted = entries.sorted { lhs, rhs in
+            let lhsIsActive = (lhs.key == activeBookID)
+            let rhsIsActive = (rhs.key == activeBookID)
+            if lhsIsActive != rhsIsActive {
+                return !lhsIsActive
+            }
             if lhs.value.updatedAt != rhs.value.updatedAt {
                 return lhs.value.updatedAt < rhs.value.updatedAt
             }
             return lhs.key < rhs.key
         }
 
+        var cloudChanged = false
         for (bookID, _) in sorted.prefix(removeCount) {
             entries.removeValue(forKey: bookID)
             pendingCloudWrites.remove(bookID)
             if pruneCloudNow {
-                cloud.removeObject(forKey: Self.cloudKey(for: bookID))
+                let cloudKey = Self.cloudKey(for: bookID)
+                if cloud.object(forKey: cloudKey) != nil {
+                    cloud.removeObject(forKey: cloudKey)
+                    cloudChanged = true
+                }
                 pendingCloudRemovals.remove(bookID)
+                syncedBookIDs.remove(bookID)
             } else {
                 pendingCloudRemovals.insert(bookID)
             }
         }
 
-        return true
+        return (true, cloudChanged)
     }
 
-    private func pruneCloud(limit: Int, target: Int) -> Bool {
-        let cloudKeys = cloud.dictionaryRepresentation.compactMap { key, value -> (key: String, updatedAt: Double)? in
+    @discardableResult
+    private func pruneCloud(limit: Int, target: Int) -> (localChanged: Bool, cloudChanged: Bool) {
+        let cloudKeys = cloud.dictionaryRepresentation.compactMap { key, value -> (key: String, bookID: String, updatedAt: Double)? in
             guard key.hasPrefix(Self.cloudKeyPrefix) else { return nil }
+            let bookID = String(key.dropFirst(Self.cloudKeyPrefix.count))
             let decoded = Self.decodeCloudValue(value)
-            return (key, decoded?.updatedAt ?? -Double.infinity)
+            return (key, bookID, decoded?.updatedAt ?? -Double.infinity)
         }
 
-        guard cloudKeys.count > limit else { return false }
+        guard cloudKeys.count > limit else { return (false, false) }
 
         let removeCount = cloudKeys.count - target
-        guard removeCount > 0 else { return false }
+        guard removeCount > 0 else { return (false, false) }
 
         let sorted = cloudKeys.sorted { lhs, rhs in
+            let lhsIsActive = (lhs.bookID == activeBookID)
+            let rhsIsActive = (rhs.bookID == activeBookID)
+            if lhsIsActive != rhsIsActive {
+                return !lhsIsActive
+            }
             if lhs.updatedAt != rhs.updatedAt {
                 return lhs.updatedAt < rhs.updatedAt
             }
             return lhs.key < rhs.key
         }
 
-        var changed = false
+        var localChanged = false
+        var cloudChanged = false
         for item in sorted.prefix(removeCount) {
             cloud.removeObject(forKey: item.key)
-            let bookID = String(item.key.dropFirst(Self.cloudKeyPrefix.count))
-            pendingCloudWrites.remove(bookID)
-            pendingCloudRemovals.remove(bookID)
-            changed = true
+            cloudChanged = true
+            if entries.removeValue(forKey: item.bookID) != nil {
+                localChanged = true
+            }
+            pendingCloudWrites.remove(item.bookID)
+            pendingCloudRemovals.remove(item.bookID)
+            syncedBookIDs.remove(item.bookID)
         }
-        return changed
+        return (localChanged, cloudChanged)
     }
 
     // MARK: - Debounce & persistence

@@ -313,3 +313,89 @@ struct AutoSpreadPolicyTests {
                                       userPinnedMode: false, spreadPreference: .twoPagesLTR) == nil)
     }
 }
+
+private final class ScopeSpy: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var startCalls: [URL] = []
+    private(set) var stopCalls: [URL] = []
+
+    func recordStart(_ url: URL) -> Bool {
+        lock.lock()
+        startCalls.append(url)
+        lock.unlock()
+        return true
+    }
+
+    func recordStop(_ url: URL) {
+        lock.lock()
+        stopCalls.append(url)
+        lock.unlock()
+    }
+}
+
+struct SecurityScopedURLResolverTests {
+    @Test func securityScopedAccessTrackerRefcountingAndDoubleRelease() {
+        let spy = ScopeSpy()
+        let tracker = SecurityScopedAccessTracker(
+            startScope: { spy.recordStart($0) },
+            stopScope: { spy.recordStop($0) },
+            isReadable: { _ in false }
+        )
+
+        let urlA = URL(fileURLWithPath: "/tmp/books/a.pdf")
+        let equivalentURLA = URL(fileURLWithPath: "/tmp/books/sub/../a.pdf")
+
+        // Two overlapping accesses to the same standardized path start scope once.
+        #expect(tracker.startAccess(urlA))
+        #expect(tracker.startAccess(equivalentURLA))
+        #expect(spy.startCalls.count == 1)
+        #expect(spy.stopCalls.isEmpty)
+        #expect(tracker.activeRefCount(for: urlA) == 2)
+
+        // Releasing first reference keeps access alive for the second.
+        tracker.stopAccess(equivalentURLA)
+        #expect(spy.stopCalls.isEmpty)
+        #expect(tracker.activeRefCount(for: urlA) == 1)
+
+        // Releasing second reference stops access once.
+        tracker.stopAccess(urlA)
+        #expect(spy.stopCalls.count == 1)
+        #expect(tracker.activeRefCount(for: urlA) == 0)
+
+        // Double-release is a safe no-op and never underflows.
+        tracker.stopAccess(urlA)
+        #expect(spy.stopCalls.count == 1)
+        #expect(tracker.activeRefCount(for: urlA) == 0)
+
+        // Handle-based double-release must not decrement a sibling handle's refcount.
+        let handle1 = tracker.acquireHandle(urlA)
+        let handle2 = tracker.acquireHandle(equivalentURLA)
+        #expect(handle1 != nil)
+        #expect(handle2 != nil)
+        #expect(spy.startCalls.count == 2)
+        #expect(tracker.activeRefCount(for: urlA) == 2)
+
+        handle1?.release()
+        handle1?.release()
+        #expect(spy.stopCalls.count == 1)
+        #expect(tracker.activeRefCount(for: urlA) == 1)
+
+        handle2?.release()
+        handle2?.release()
+        #expect(spy.stopCalls.count == 2)
+        #expect(tracker.activeRefCount(for: urlA) == 0)
+
+        // stopAll stops each unique active resource once regardless of refcount.
+        let urlB = URL(fileURLWithPath: "/tmp/books/b.pdf")
+        #expect(tracker.startAccess(urlA))
+        #expect(tracker.startAccess(equivalentURLA))
+        #expect(tracker.startAccess(urlB))
+        #expect(tracker.activeRefCount(for: urlA) == 2)
+        #expect(tracker.activeRefCount(for: urlB) == 1)
+
+        tracker.stopAll()
+        #expect(spy.stopCalls.count == 4)
+        #expect(tracker.activeRefCount(for: urlA) == 0)
+        #expect(tracker.activeRefCount(for: urlB) == 0)
+    }
+}

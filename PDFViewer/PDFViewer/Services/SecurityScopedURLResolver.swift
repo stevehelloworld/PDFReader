@@ -1,17 +1,152 @@
 import Foundation
 
+/// Thread-safe, reference-counted tracker for security-scoped URL acquisitions.
+final class SecurityScopedAccessTracker: @unchecked Sendable {
+    private struct ActiveEntry {
+        let scopedURL: URL
+        var count: Int
+    }
+
+    /// One-shot token representing an active access acquisition. Calling `release()`
+    /// more than once is a safe no-op and never decrements another holder's refcount.
+    final class Handle: @unchecked Sendable {
+        private let tracker: SecurityScopedAccessTracker
+        private let url: URL
+        private let lock = NSLock()
+        private var isReleased: Bool
+
+        fileprivate init(tracker: SecurityScopedAccessTracker, url: URL, initiallyReleased: Bool = false) {
+            self.tracker = tracker
+            self.url = url
+            self.isReleased = initiallyReleased
+        }
+
+        func release() {
+            lock.lock()
+            let shouldRelease = !isReleased
+            isReleased = true
+            lock.unlock()
+
+            if shouldRelease {
+                tracker.stopAccess(url)
+            }
+        }
+    }
+
+    private let startScope: @Sendable (URL) -> Bool
+    private let stopScope: @Sendable (URL) -> Void
+    private let isReadable: @Sendable (String) -> Bool
+    private let lock = NSLock()
+    private var activeURLs: [URL: ActiveEntry] = [:]
+
+    init(
+        startScope: @escaping @Sendable (URL) -> Bool = { $0.startAccessingSecurityScopedResource() },
+        stopScope: @escaping @Sendable (URL) -> Void = { $0.stopAccessingSecurityScopedResource() },
+        isReadable: @escaping @Sendable (String) -> Bool = { FileManager.default.isReadableFile(atPath: $0) }
+    ) {
+        self.startScope = startScope
+        self.stopScope = stopScope
+        self.isReadable = isReadable
+    }
+
+    @discardableResult
+    func startAccess(_ url: URL) -> Bool {
+        acquire(url) != nil
+    }
+
+    func acquireHandle(_ url: URL) -> Handle? {
+        guard let didAcquireScope = acquire(url) else {
+            return nil
+        }
+        return Handle(tracker: self, url: url, initiallyReleased: !didAcquireScope)
+    }
+
+    func stopAccess(_ url: URL) {
+        let standard = canonicalKey(for: url)
+        var urlToStop: URL?
+
+        lock.lock()
+        if let existing = activeURLs[standard] {
+            if existing.count > 1 {
+                activeURLs[standard] = ActiveEntry(scopedURL: existing.scopedURL, count: existing.count - 1)
+            } else {
+                activeURLs.removeValue(forKey: standard)
+                urlToStop = existing.scopedURL
+            }
+        }
+        lock.unlock()
+
+        if let urlToStop {
+            stopScope(urlToStop)
+        }
+    }
+
+    func stopAll() {
+        lock.lock()
+        let entries = Array(activeURLs.values)
+        activeURLs.removeAll()
+        lock.unlock()
+
+        for entry in entries {
+            stopScope(entry.scopedURL)
+        }
+    }
+
+    func activeRefCount(for url: URL) -> Int {
+        let standard = canonicalKey(for: url)
+        lock.lock()
+        let count = activeURLs[standard]?.count ?? 0
+        lock.unlock()
+        return count
+    }
+
+    /// Returns `true` if a security scope is tracked, `false` if non-scoped but readable,
+    /// or `nil` if the URL cannot be accessed.
+    private func acquire(_ url: URL) -> Bool? {
+        let standard = canonicalKey(for: url)
+
+        lock.lock()
+        if let existing = activeURLs[standard] {
+            activeURLs[standard] = ActiveEntry(scopedURL: existing.scopedURL, count: existing.count + 1)
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        let ok = startScope(url)
+        if ok {
+            var shouldStopRedundantStart = false
+            lock.lock()
+            if let existing = activeURLs[standard] {
+                activeURLs[standard] = ActiveEntry(scopedURL: existing.scopedURL, count: existing.count + 1)
+                shouldStopRedundantStart = true
+            } else {
+                activeURLs[standard] = ActiveEntry(scopedURL: url, count: 1)
+            }
+            lock.unlock()
+
+            if shouldStopRedundantStart {
+                stopScope(url)
+            }
+            return true
+        }
+
+        // For non-scoped URLs (e.g. app container copies), startAccess returns false but path is still valid.
+        return isReadable(url.path) ? false : nil
+    }
+
+    private func canonicalKey(for url: URL) -> URL {
+        url.standardizedFileURL
+    }
+}
+
 /// Creates and resolves security-scoped bookmarks for sandboxed file access.
 enum SecurityScopedURLResolver {
-    /// Track balanced security-scope acquisitions. A URL can be opened by a new
-    /// session before the previous session releases it, so this must be ref-counted.
-    private static var activeURLs: [URL: Int] = [:]
-    private static let lock = NSLock()
+    private static let tracker = SecurityScopedAccessTracker()
 
     static func makeBookmark(for url: URL) -> Data? {
-        let didStart = url.startAccessingSecurityScopedResource()
-        defer {
-            if didStart { url.stopAccessingSecurityScopedResource() }
-        }
+        let handle = tracker.acquireHandle(url)
+        defer { handle?.release() }
 
         #if os(macOS)
         return try? url.bookmarkData(
@@ -65,42 +200,18 @@ enum SecurityScopedURLResolver {
 
     @discardableResult
     static func startAccess(_ url: URL) -> Bool {
-        let ok = url.startAccessingSecurityScopedResource()
-        // For non-scoped URLs (e.g. app container copies), startAccess returns false but path is still valid.
-        let usable = ok || FileManager.default.isReadableFile(atPath: url.path)
-        if ok {
-            let standard = url.standardizedFileURL
-            lock.lock()
-            activeURLs[standard, default: 0] += 1
-            lock.unlock()
-        }
-        return usable
+        tracker.startAccess(url)
+    }
+
+    static func acquireHandle(_ url: URL) -> SecurityScopedAccessTracker.Handle? {
+        tracker.acquireHandle(url)
     }
 
     static func stopAccess(_ url: URL) {
-        let standard = url.standardizedFileURL
-        lock.lock()
-        let count = activeURLs[standard, default: 0]
-        if count > 1 {
-            activeURLs[standard] = count - 1
-        } else {
-            activeURLs.removeValue(forKey: standard)
-        }
-        lock.unlock()
-        if count > 0 {
-            url.stopAccessingSecurityScopedResource()
-        }
+        tracker.stopAccess(url)
     }
 
     static func stopAll() {
-        lock.lock()
-        let urls = activeURLs
-        activeURLs.removeAll()
-        lock.unlock()
-        for (url, count) in urls {
-            for _ in 0..<count {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
+        tracker.stopAll()
     }
 }
